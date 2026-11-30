@@ -38,7 +38,7 @@ cd "$DIR" || exit 1
 # what the binary and the plugins are called here
 
 case "$(uname -s)" in
-  CYGWIN*|MINGW*|MSYS*) PLUGIN_SUFFIX="dll"; CANDIDATES="./hashcat.exe";            LIBRARIES="hashcat.dll" ;;
+  CYGWIN*|MINGW*|MSYS*) PLUGIN_SUFFIX="dll"; CANDIDATES="./hashcat.exe";            LIBRARIES="hashcat-*.dll" ;;
   *)                    PLUGIN_SUFFIX="so";  CANDIDATES="./hashcat.bin ./hashcat";  LIBRARIES="libhashcat.so.* libhashcat.*.dylib" ;;
 esac
 
@@ -353,7 +353,7 @@ if [ -n "$LIBRARY" ] && [ -z "$MISSING_TOOL" ]; then
   check_exports modules module_ "module_init"
   check_exports bridges bridge_ "bridge_init"
   check_exports feeds   ""       "GENERIC_PLUGIN_OPTIONS GENERIC_PLUGIN_VERSION global_init global_term thread_init thread_next thread_term" \
-                                 "global_keyspace thread_seek global_keyspace_u128 thread_seek_u128 global_dev_init thread_next_dev global_explain global_explain_u128"
+                                 "global_keyspace thread_seek global_keyspace_u128 thread_seek_u128 global_dev_init thread_next_dev global_dev_cands global_explain global_explain_u128"
   check_feed_pairs
 fi
 

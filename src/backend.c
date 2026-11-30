@@ -41,6 +41,8 @@
 #include "status_rc.h"
 
 #if defined (__linux__)
+#include <sys/ioctl.h>
+
 static const char *const  dri_card0_path = "/dev/dri/card0";
 
 static const char *const  drm_card0_vendor_path = "/sys/class/drm/card0/device/vendor";
@@ -168,19 +170,39 @@ u64 gidvid_to_feed_pos (const hc_device_param_t *device_param, const u64 gidvid)
 // Where in the keyspace the word behind a work item came from. A batch counts on from
 // words_off_launch until a run of its own begins, and from there the last run that begins at or
 // before the word gives its position. See pw_run_t.
+//
+// A batch can hold a run after every reject, so the run is found by bisection rather than by a walk.
+// The runs begin at ascending candidates, because pw_runs_from () moves a run that has none yet.
 
 u128 gidvid_to_word_pos (const hc_device_param_t *device_param, const u64 gidvid)
 {
   const u64 feed_pos = gidvid_to_feed_pos (device_param, gidvid);
 
+  u32 lo = 0;
+  u32 hi = device_param->runs_launch_cnt;
+
+  while (lo < hi)
+  {
+    const u32 mid = lo + ((hi - lo) / 2);
+
+    if (device_param->runs_launch_buf[mid].pws_idx > feed_pos)
+    {
+      hi = mid;
+    }
+    else
+    {
+      lo = mid + 1;
+    }
+  }
+
+  // lo is the number of runs that begin at or before the word
+
   u64  run_idx = 0;
   u128 run_off = device_param->words_off_launch;
 
-  for (u32 i = 0; i < device_param->runs_launch_cnt; i++)
+  if (lo > 0)
   {
-    const pw_run_t *run = &device_param->runs_launch_buf[i];
-
-    if (run->pws_idx > feed_pos) break;
+    const pw_run_t *run = &device_param->runs_launch_buf[lo - 1];
 
     run_idx = run->pws_idx;
     run_off = run->words_off;
@@ -760,6 +782,7 @@ static const hc_dev_kern_t kern_run_all[] =
   HC_DEV_KERN_AUX4,
   HC_DEV_KERN_AUX5,
   HC_DEV_KERN_AUX6,
+  HC_DEV_KERN_AUX7,
   HC_DEV_KERN_1R,
   HC_DEV_KERN_2R,
   HC_DEV_KERN_3R,
@@ -795,18 +818,21 @@ static hc_dev_kern_t kern_run_to_slot (const int kern_run)
     case KERN_RUN_AUX4:   return HC_DEV_KERN_AUX4;
     case KERN_RUN_AUX5:   return HC_DEV_KERN_AUX5;
     case KERN_RUN_AUX6:   return HC_DEV_KERN_AUX6;
+    case KERN_RUN_AUX7:   return HC_DEV_KERN_AUX7;
   }
 
   return HC_DEV_KERN_CNT;
 }
 
 // The auxiliary kernels in slot order, so the kernel setup and the association run walk them rather
-// than repeat a block per slot. Adding a slot is 7 lines: one entry here, one in the switch above,
-// one in aux_kern_run_selftest in selftest.c, and in types.h one each in kern_run_t, hc_dev_kern_t,
-// the KERN_BIT_ defines and AUX_KERNEL_CNT.
+// than repeat a block per slot. Adding a slot is eight lines: one entry here, one in the switch
+// above, one in kern_run_all above that, one in aux_kern_run_selftest in selftest.c, and in types.h
+// one each in kern_run_t, hc_dev_kern_t, the KERN_BIT_ defines and AUX_KERNEL_CNT.
 //
-// Only the 4 in types.h are checked for you. Raising AUX_KERNEL_CNT without extending both tables
-// compiles without a diagnostic and leaves the new slot reading kern_run 0.
+// Only the four in types.h are checked for you. Raising AUX_KERNEL_CNT without extending both
+// aux_kern_run tables compiles without a diagnostic and leaves the new slot reading kern_run 0. A
+// slot missing from kern_run_all compiles too, and its private memory is left out of the device
+// memory estimate.
 
 static const int aux_kern_run[AUX_KERNEL_CNT] =
 {
@@ -816,6 +842,7 @@ static const int aux_kern_run[AUX_KERNEL_CNT] =
   KERN_RUN_AUX4,
   KERN_RUN_AUX5,
   KERN_RUN_AUX6,
+  KERN_RUN_AUX7,
 };
 
 static void **kernel_params_mp_with_id (hc_device_param_t *device_param, const int kern_run)
@@ -1062,6 +1089,167 @@ static bool amd_free_mem_disabled (void)
 
   return hc_env_flag ("HASHCAT_NO_AMD_FREE_MEM", &cache);
 }
+
+#if defined (__linux__)
+
+// DRM_XE_DEVICE_QUERY_MEM_REGIONS reports the size of each memory region of an xe card and the
+// bytes every process together holds there. The layouts are those of the kernel's drm/xe_drm.h,
+// which older distributions do not ship.
+
+typedef struct xe_device_query
+{
+  u64 extensions;
+  u32 query;
+  u32 size;
+  u64 data;
+  u64 reserved[2];
+
+} xe_device_query_t;
+
+typedef struct xe_mem_region
+{
+  u16 mem_class;
+  u16 instance;
+  u32 min_page_size;
+  u64 total_size;
+  u64 used;
+  u64 cpu_visible_size;
+  u64 cpu_visible_used;
+  u64 reserved[6];
+
+} xe_mem_region_t;
+
+typedef struct xe_query_mem_regions
+{
+  u32 num_mem_regions;
+  u32 pad;
+
+  xe_mem_region_t mem_regions[];
+
+} xe_query_mem_regions_t;
+
+#define XE_IOCTL_DEVICE_QUERY       _IOWR ('d', 0x40 + 0x00, xe_device_query_t)
+#define XE_DEVICE_QUERY_MEM_REGIONS 1
+#define XE_MEM_REGION_CLASS_VRAM    1
+
+// Returns false when the driver gives no figure. Linux 6.18, 6.17.4 and 6.12.54 report the used
+// figure to every process. Earlier kernels report it only to a process with CAP_PERFMON or
+// CAP_SYS_ADMIN, and 0 to everyone else. A real reading is never 0, because the driver keeps some
+// VRAM for itself. A full card is an answer, 0 bytes free, and not a missing one.
+
+static bool xe_vram_free_fd (const int fd, u64 *vram_free)
+{
+  xe_device_query_t query;
+
+  memset (&query, 0, sizeof (query));
+
+  query.query = XE_DEVICE_QUERY_MEM_REGIONS;
+
+  if (ioctl (fd, XE_IOCTL_DEVICE_QUERY, &query) == -1) return false;
+
+  if (query.size < sizeof (xe_query_mem_regions_t)) return false;
+
+  xe_query_mem_regions_t *regions = (xe_query_mem_regions_t *) hccalloc (1, query.size);
+
+  if (regions == NULL) return false;
+
+  query.data = (u64) (uintptr_t) regions;
+
+  u64 total = 0;
+  u64 used  = 0;
+
+  if (ioctl (fd, XE_IOCTL_DEVICE_QUERY, &query) == 0)
+  {
+    const u32 regions_max = (query.size - sizeof (xe_query_mem_regions_t)) / sizeof (xe_mem_region_t);
+
+    const u32 regions_cnt = MIN (regions->num_mem_regions, regions_max);
+
+    for (u32 i = 0; i < regions_cnt; i++)
+    {
+      const xe_mem_region_t *region = &regions->mem_regions[i];
+
+      if (region->mem_class != XE_MEM_REGION_CLASS_VRAM) continue;
+
+      total += region->total_size;
+      used  += region->used;
+    }
+  }
+
+  hcfree (regions);
+
+  if (used == 0) return false;
+
+  *vram_free = (used >= total) ? 0 : total - used;
+
+  return true;
+}
+
+// The OpenCL device is found by its PCI address. It counts only if the driver bound to it is xe,
+// and its render node is the one listed in the device's drm folder in sysfs.
+
+static bool xe_vram_free (const hc_device_param_t *device_param, u64 *vram_free)
+{
+  char syspath[64];
+
+  snprintf (syspath, sizeof (syspath), "/sys/bus/pci/devices/%04x:%02x:%02x.%x", device_param->pcie_domain, device_param->pcie_bus, device_param->pcie_device, device_param->pcie_function);
+
+  char link_path[HCBUFSIZ_TINY];
+
+  snprintf (link_path, sizeof (link_path), "%s/driver", syspath);
+
+  char driver[HCBUFSIZ_TINY];
+
+  const ssize_t driver_len = readlink (link_path, driver, sizeof (driver) - 1);
+
+  if (driver_len == -1) return false;
+
+  driver[driver_len] = 0;
+
+  const char *driver_name = strrchr (driver, '/');
+
+  if (driver_name == NULL) return false;
+
+  if (strcmp (driver_name, "/xe") != 0) return false;
+
+  char drm_path[HCBUFSIZ_TINY];
+
+  snprintf (drm_path, sizeof (drm_path), "%s/drm", syspath);
+
+  DIR *dir = opendir (drm_path);
+
+  if (dir == NULL) return false;
+
+  char node_path[HCBUFSIZ_TINY];
+
+  node_path[0] = 0;
+
+  struct dirent *entry = NULL;
+
+  while ((entry = readdir (dir)) != NULL)
+  {
+    if (strncmp (entry->d_name, "renderD", 7) != 0) continue;
+
+    snprintf (node_path, sizeof (node_path), "/dev/dri/%s", entry->d_name);
+
+    break;
+  }
+
+  closedir (dir);
+
+  if (node_path[0] == 0) return false;
+
+  const int fd = open (node_path, O_RDWR | O_CLOEXEC);
+
+  if (fd == -1) return false;
+
+  const bool answered = xe_vram_free_fd (fd, vram_free);
+
+  close (fd);
+
+  return answered;
+}
+
+#endif
 
 // Drop a device, and say what for.
 //
@@ -3075,7 +3263,14 @@ static int choose_kernel (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_
 
             if (hashconfig->kern_bits & KERN_BIT_HOOK23)
             {
-              if (run_hook23_host (hashcat_ctx, device_param, salt_pos, pws_cnt) == -1) return -1;
+              const int rc_hook = run_hook23_host (hashcat_ctx, device_param, salt_pos, pws_cnt);
+
+              if (rc_hook == -1) return -1;
+
+              // the host buffer still holds the verdicts of the previous digest, so a pass the hook
+              // did not finish must not reach the comp kernel
+
+              if (rc_hook == 1) break;
 
               if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_HOOKS], 0, device_param->hooks_buf, pws_cnt * hashconfig->hook_size) == -1) return -1;
             }
@@ -4183,7 +4378,7 @@ u32 salts_in_turn (const hashcat_ctx_t *hashcat_ctx)
   return hashes->salts_cnt;
 }
 
-// Whether a device tests every salt of the list in one launch, which a module declares for its kernels
+// Whether a device tests many salts of the list in one launch, which a module declares for its kernels
 // in module_salt_sweep (). Only a fast hash can, because a slow hash keeps state for one salt from one
 // kernel to the next. -a 9 is left out, since each of its launches already serves every salt of its
 // batch, and --stdout launches nothing.
@@ -6764,106 +6959,173 @@ static void speed_only_window (hc_device_param_t *device_param)
   device_param->outerloop_msec     = total_msec;
 }
 
-// The sweep of a device whose kernels test every salt of the list in one launch, see
-// module_salt_sweep (). It is a single launch, and it books for each live salt what a launch of its own
-// would have booked, so the progress counters, the speed and --progress-only read as they do for a
-// sweep that launches salt by salt. The kernel walks only the live salts, listed by position in the
-// sweep buffer, and check_cracked () drops a second crack of a digest that is already cracked.
+// How many salts the next sweep launch tests, of the left_cnt still to test in this chunk, for a launch
+// of work candidates per salt. The count was sized against the target on a launch of sweep_group_work
+// candidates per salt. A launch with more of them takes at most proportionally longer, so it takes
+// proportionally fewer salts, and one with fewer keeps the count. The salts left are spread evenly over
+// the launches they need, so the launches of a chunk run the same length.
+//
+// The count never falls below the group autotune tuned the launch for and timed within the target. A
+// launch is not always shorter for fewer salts: a kernel that hashes each candidate once per window of
+// salts, as 5500 does, takes as long for part of a window as for all of it, and a smaller group would
+// only hash the candidates again.
 
-static int salt_sweep_launch (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 highest_pw_len, const u64 pws_pos, const u64 pws_cnt, const u64 launch_cnt, const u64 launch_step, const u64 innerloop_left, const u64 innerloop_cnt, const double salt_share, u32 *live_salts, const u32 live_cnt)
+static u32 salt_sweep_group (const hc_device_param_t *device_param, const u32 left_cnt, const u64 work)
+{
+  double group_cnt = (double) device_param->sweep_group_cnt;
+
+  if ((device_param->sweep_group_work > 0) && (work > device_param->sweep_group_work))
+  {
+    group_cnt = (group_cnt * (double) device_param->sweep_group_work) / (double) work;
+  }
+
+  group_cnt = MAX (group_cnt, (double) device_param->sweep_group_tuned);
+  group_cnt = MAX (group_cnt, 1);
+
+  if ((double) left_cnt <= group_cnt) return left_cnt;
+
+  const u64 launches = CEILDIV ((u64) left_cnt, (u64) group_cnt);
+
+  const u32 even_cnt = (u32) CEILDIV ((u64) left_cnt, launches);
+
+  return even_cnt;
+}
+
+// The salts a launch of this work tests in the target time, from the kernel time of the launch that
+// just tested group_cnt of them. It is the time autotune holds against the target as well. A launch
+// takes about proportionally longer for more salts, so a group of that many runs about as long as the
+// target.
+
+static void salt_sweep_measured (const hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 group_cnt, const u64 work)
+{
+  const u32 exec_last = (device_param->exec_pos + EXEC_CACHE - 1) % EXEC_CACHE;
+
+  const double exec_msec = device_param->exec_msec[exec_last];
+
+  if (exec_msec <= 0) return;
+
+  // A count past the live salts is kept, so a launch with more work is sized from what this one could
+  // have tested rather than from the salts it had.
+
+  const double fit = ((double) group_cnt * hashcat_ctx->backend_ctx->target_msec) / exec_msec;
+
+  device_param->sweep_group_cnt  = (u32) MIN (MAX (fit, 1), (double) 0xffffffff);
+  device_param->sweep_group_work = work;
+}
+
+// The sweep of a device whose kernels test many salts in one launch, see module_salt_sweep (). A launch
+// takes longer the more salts it tests, and one over every live salt of a long list ran far past the
+// target. So the live salts go in groups of one launch each, sized to the target by
+// salt_sweep_group (), and the first one is the group autotune tuned the launch for, see
+// autotune_sweep_group ().
+//
+// A launch books for each salt of its group what a launch of its own would have booked, so the
+// progress counters, the speed and --progress-only read as they do for a sweep that launches salt by
+// salt. The kernel walks only the salts of its group, listed by position in the sweep buffer, and
+// check_cracked () drops a second crack of a digest that is already cracked.
+
+static int salt_sweep_launch (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 highest_pw_len, const u64 pws_pos, const u64 pws_cnt, const u64 launch_cnt, const u64 launch_step, const u64 innerloop_left, const u64 innerloop_cnt, const double salt_share, const u32 *live_salts, const u32 live_cnt)
 {
   const hashes_t       *hashes       = hashcat_ctx->hashes;
   status_ctx_t         *status_ctx   = hashcat_ctx->status_ctx;
   const user_options_t *user_options = hashcat_ctx->user_options;
 
-  wait_while_paused (status_ctx);
-
-  // A salt cracked since the list was built, possibly by another device, books the chunk as done and
-  // is not counted as tested. The salts left are moved to the front of the list.
-
-  u32 tested_cnt = 0;
-
-  hc_thread_mutex_lock (status_ctx->mux_counter);
-
-  for (u32 live_pos = 0; live_pos < live_cnt; live_pos++)
-  {
-    const u32 salt_pos = live_salts[live_pos];
-
-    if (hashes->salts_shown[salt_pos] == 1)
-    {
-      status_ctx->words_progress_done[salt_pos] += launch_step;
-
-      continue;
-    }
-
-    live_salts[tested_cnt] = salt_pos;
-
-    tested_cnt++;
-  }
-
-  hc_thread_mutex_unlock (status_ctx->mux_counter);
-
-  if (tested_cnt == 0) return 0;
-
-  // The kernel tests the live salts, not the whole list: a salt cracked since the list was built
-  // costs nothing in this launch. The list carries the position of each live salt, and the kernel
-  // reads the salt through it, so mark_hash () still names the salt of the list.
-
   u32 *sweep_buf_host = device_param->sweep_buf_host;
 
-  for (u32 tested_pos = 0; tested_pos < tested_cnt; tested_pos++)
+  const u64 work = launch_cnt * innerloop_left;
+
+  u32 live_pos = 0;
+
+  while (live_pos < live_cnt)
   {
-    sweep_buf_host[tested_pos] = live_salts[tested_pos];
-  }
+    wait_while_paused (status_ctx);
 
-  if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_SWEEP_BUF], 0, sweep_buf_host, (u64) tested_cnt * sizeof (u32)) == -1) return -1;
+    const u32 group_want = salt_sweep_group (device_param, live_cnt - live_pos, work);
 
-  // The launch answers for every digest of the list, so the digest fields span all of them, and
-  // mark_hash () has room for a crack of any of them.
+    // A salt cracked since the list was built, possibly by another device, books the chunk as done
+    // and is not counted as tested. The kernel tests the rest of the group, not the whole list. The
+    // list carries the position of each salt, and the kernel reads the salt through it, so
+    // mark_hash () still names the salt of the list.
 
-  device_param->kernel_param.salts_cnt           = tested_cnt;
-  device_param->kernel_param.salt_pos_host       = 0;
-  device_param->kernel_param.digests_cnt         = hashes->digests_cnt;
-  device_param->kernel_param.digests_offset_host = 0;
-
-  if (choose_kernel (hashcat_ctx, device_param, highest_pw_len, pws_pos, launch_cnt, device_param->launch_chunk_kind, 0, false) == -1) return -1;
-
-  if (status_ctx->run_thread_level2 == true)
-  {
-    const double speed_msec = hc_timer_get (device_param->timer_speed);
-
-    hc_timer_set (&device_param->timer_speed);
-
-    u32 speed_pos = device_param->speed_pos;
-
-    device_param->speed_cnt[speed_pos] = launch_step * tested_cnt;
-
-    device_param->speed_msec[speed_pos] = speed_msec;
-
-    device_param->speed_words[speed_pos] = (((double) pws_cnt * (double) innerloop_left) / (double) innerloop_cnt) * salt_share * (double) tested_cnt;
-
-    speed_pos++;
-
-    if (speed_pos == SPEED_CACHE)
-    {
-      speed_pos = 0;
-    }
-
-    device_param->speed_pos = speed_pos;
+    u32 group_cnt = 0;
 
     hc_thread_mutex_lock (status_ctx->mux_counter);
 
-    for (u32 tested_pos = 0; tested_pos < tested_cnt; tested_pos++) status_ctx->words_progress_done[live_salts[tested_pos]] += launch_step;
+    while ((live_pos < live_cnt) && (group_cnt < group_want))
+    {
+      const u32 salt_pos = live_salts[live_pos];
+
+      live_pos++;
+
+      if (hashes->salts_shown[salt_pos] == 1)
+      {
+        status_ctx->words_progress_done[salt_pos] += launch_step;
+
+        continue;
+      }
+
+      sweep_buf_host[group_cnt] = salt_pos;
+
+      group_cnt++;
+    }
 
     hc_thread_mutex_unlock (status_ctx->mux_counter);
-  }
 
-  if (user_options->speed_only == true)
-  {
-    if (speed_only_stop (device_param, user_options->slow_candidates) == true) return 0;
-  }
+    if (group_cnt == 0) continue;
 
-  if (check_cracked (hashcat_ctx, device_param) == -1) return -1;
+    if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_SWEEP_BUF], 0, sweep_buf_host, (u64) group_cnt * sizeof (u32)) == -1) return -1;
+
+    // The launch answers for every digest of the list, so the digest fields span all of them, and
+    // mark_hash () has room for a crack of any of them.
+
+    device_param->kernel_param.salts_cnt           = group_cnt;
+    device_param->kernel_param.salt_pos_host       = 0;
+    device_param->kernel_param.digests_cnt         = hashes->digests_cnt;
+    device_param->kernel_param.digests_offset_host = 0;
+
+    if (choose_kernel (hashcat_ctx, device_param, highest_pw_len, pws_pos, launch_cnt, device_param->launch_chunk_kind, 0, false) == -1) return -1;
+
+    salt_sweep_measured (hashcat_ctx, device_param, group_cnt, work);
+
+    if (status_ctx->run_thread_level2 == true)
+    {
+      const double speed_msec = hc_timer_get (device_param->timer_speed);
+
+      hc_timer_set (&device_param->timer_speed);
+
+      u32 speed_pos = device_param->speed_pos;
+
+      device_param->speed_cnt[speed_pos] = launch_step * group_cnt;
+
+      device_param->speed_msec[speed_pos] = speed_msec;
+
+      device_param->speed_words[speed_pos] = (((double) pws_cnt * (double) innerloop_left) / (double) innerloop_cnt) * salt_share * (double) group_cnt;
+
+      speed_pos++;
+
+      if (speed_pos == SPEED_CACHE)
+      {
+        speed_pos = 0;
+      }
+
+      device_param->speed_pos = speed_pos;
+
+      hc_thread_mutex_lock (status_ctx->mux_counter);
+
+      for (u32 group_pos = 0; group_pos < group_cnt; group_pos++) status_ctx->words_progress_done[sweep_buf_host[group_pos]] += launch_step;
+
+      hc_thread_mutex_unlock (status_ctx->mux_counter);
+    }
+
+    if (user_options->speed_only == true)
+    {
+      if (speed_only_stop (device_param, user_options->slow_candidates) == true) return 0;
+    }
+
+    if (check_cracked (hashcat_ctx, device_param) == -1) return -1;
+
+    if (status_ctx->run_thread_level2 == false) break;
+  }
 
   return 0;
 }
@@ -12147,6 +12409,27 @@ int backend_ctx_devices_init (hashcat_ctx_t *hashcat_ctx, const int comptime)
         }
       }
 
+      // Still nothing? On Linux the xe kernel driver answers for an Intel card itself, counting
+      // what other processes hold. The walk below is no substitute there: xe never refuses an
+      // allocation, it moves other processes' buffers to system memory to make room. The walk then
+      // reports the whole card as free, and the buffers it displaced stay in system memory until
+      // their owner runs again.
+
+      #if defined (__linux__)
+      if ((updated_device_available_mem == false) && (device_param->opencl_device_type & CL_DEVICE_TYPE_GPU) && (device_param->device_host_unified_memory == 0))
+      {
+        u64 vram_free = 0;
+
+        if (xe_vram_free (device_param, &vram_free) == true)
+        {
+          device_param->device_available_mem        = MIN (vram_free, device_param->device_global_mem);
+          device_param->device_available_mem_source = MEM_SOURCE_DRM;
+
+          updated_device_available_mem = true;
+        }
+      }
+      #endif
+
       // if not found ... use old strategy
 
       if (updated_device_available_mem == false)
@@ -12162,9 +12445,9 @@ int backend_ctx_devices_init (hashcat_ctx_t *hashcat_ctx, const int comptime)
 
           device_param->device_available_mem = device_param->device_global_mem - MAX_ALLOC_CHECKS_SIZE;
 
-          // Reached only when neither a CUDA/HIP twin nor the AMD extension could answer, so the
-          // runtime genuinely does not report free memory. Walking allocations until one fails is a
-          // measurement; the physical size minus a percentage is not.
+          // Reached only when neither a CUDA/HIP twin, the AMD extension nor the xe driver could
+          // answer, so the runtime genuinely does not report free memory. Walking allocations until
+          // one fails is a measurement; the physical size minus a percentage is not.
 
           if ((device_param->opencl_device_type & CL_DEVICE_TYPE_GPU) && (device_param->device_host_unified_memory == 0))
           {
@@ -12597,6 +12880,9 @@ void backend_ctx_devices_sync_tuning (hashcat_ctx_t *hashcat_ctx)
     device_param->kernel_loops   = leader_param->kernel_loops;
     device_param->kernel_threads = MIN (leader_param->kernel_threads, device_param->kernel_threads_max);
 
+    device_param->sweep_group_tuned = leader_param->sweep_group_tuned;
+    device_param->sweep_group_cnt   = leader_param->sweep_group_cnt;
+
     device_param->hardware_power = bridge_active (hashcat_ctx, device_param->bridge_link_device) ? bridge_workitem_multiple (hashcat_ctx, device_param->bridge_link_device)
                                  : ((hashconfig->opts_type & OPTS_TYPE_MP_MULTI_DISABLE)     ? 1 : device_param->device_processors)
                                  * ((hashconfig->opts_type & OPTS_TYPE_THREAD_MULTI_DISABLE) ? 1 : device_param->kernel_threads);
@@ -12699,6 +12985,9 @@ void backend_ctx_devices_sync_tuning (hashcat_ctx_t *hashcat_ctx)
       device_param_dst->kernel_accel   = MIN (device_param_src->kernel_accel, kernel_accel_ceiling);
       device_param_dst->kernel_loops   = device_param_src->kernel_loops;
       device_param_dst->kernel_threads = kernel_threads_aligned;
+
+      device_param_dst->sweep_group_tuned = device_param_src->sweep_group_tuned;
+      device_param_dst->sweep_group_cnt   = device_param_src->sweep_group_cnt;
 
       const u32 hardware_power = bridge_active (hashcat_ctx, device_param_dst->bridge_link_device) ? bridge_workitem_multiple (hashcat_ctx, device_param_dst->bridge_link_device)
                                : ((hashconfig->opts_type & OPTS_TYPE_MP_MULTI_DISABLE)     ? 1 : device_param_dst->device_processors)
@@ -16545,7 +16834,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
      * salt sweep
      */
 
-    // Whether this device tests every salt of the list in one launch. It is settled before the build
+    // Whether this device tests many salts of the list in one launch. It is settled before the build
     // options are asked for, and module_jit_build_options () reads it from here, so the kernel a module
     // builds and the loop that launches it follow the same answer.
 
@@ -17069,6 +17358,12 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 
       if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_SWEEP_BUF], 0, device_param->sweep_buf_host, (u64) live_cnt * sizeof (u32)) == -1) return -1;
     }
+
+    // autotune grows this group of live salts, see autotune_sweep_group ()
+
+    device_param->sweep_group_tuned = MIN (device_param->sweep_live_cnt, SWEEP_GROUP_FIRST);
+    device_param->sweep_group_cnt   = device_param->sweep_group_tuned;
+    device_param->sweep_group_work  = 0;
 
     /**
      * special buffers
@@ -18325,7 +18620,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 
         event_log_info (hashcat_ctx, "* Device #%u: memory budget, %u device(s) share this physical device", device_id + 1, device_sharers);
         event_log_info (hashcat_ctx, "  accel %u, threads %u, kernel_power %" PRIu64, kernel_accel_max, (u32) kernel_threads, kernel_power_max);
-        const char *mem_source_name[] = { "unknown/guessed", "runtime", "alias", "amd-extension", "hwmon", "probe" };
+        const char *mem_source_name[] = { "unknown/guessed", "runtime", "alias", "amd-extension", "hwmon", "probe", "drm-query" };
 
         event_log_info (hashcat_ctx, "  device_available_mem %" PRIu64 " MiB, share %" PRIu64 " MiB, source %s", device_param->device_available_mem / MiB, device_available_mem_share / MiB, mem_source_name[device_param->device_available_mem_source]);
         event_log_info (hashcat_ctx, "  size_total           %" PRIu64 " MiB", size_total / MiB);
@@ -18607,7 +18902,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     device_param->scratch_buf = scratch_buf;
 
     // Launch records for each salt, see launch_salt_t. Only salts that take turns share a loop position,
-    // and only a launch that is waited on reads a prediction. A device that tests every salt in one
+    // and only a launch that is waited on reads a prediction. A device that tests many salts in one
     // launch has no turns.
 
     const bool launch_salt_wanted = (salts_in_turn (hashcat_ctx) > 1) && (device_param->salt_sweep == false) && (device_param->launch_param_host != NULL) && (device_param->launch_result_host != NULL);
@@ -18909,6 +19204,7 @@ void backend_session_destroy (hashcat_ctx_t *hashcat_ctx)
       hcfree (slot->pws_idx);
       hcfree (slot->pws_base);
       hcfree (slot->pcfg_wmap);
+      hcfree (slot->runs.buf);
 
       // A page locked one goes back further down, where its context is current.
 
@@ -19108,6 +19404,9 @@ void backend_session_destroy (hashcat_ctx_t *hashcat_ctx)
       slot->pcfg_cells_clmem  = NULL;
       slot->pcfg_cells_size   = 0;
       slot->pcfg_wmap         = NULL;
+      slot->runs.buf          = NULL;
+      slot->runs.cnt          = 0;
+      slot->runs.max          = 0;
     }
 
     device_param->h_tmps              = NULL;
@@ -19384,12 +19683,13 @@ HC_THREAD_FUNC hook12_thread (void *p)
   {
     wait_while_paused (status_ctx);
 
-    if (status_ctx->devices_status == STATUS_RUNNING)
-    {
-      const u32 salt_pos = (hook_thread_param->salt_per_pw == true) ? (u32) (hook_thread_param->pws_pos + pw_pos) : hook_thread_param->salt_pos;
+    // as in hook23_thread (): only a stop passes a candidate over, never a pause
 
-      module_ctx->module_hook12 (hook_thread_param->device_param, hook_thread_param->hook_extra_param, hook_thread_param->hook_salts_buf, salt_pos, pw_pos);
-    }
+    if (status_ctx->run_thread_level2 == false) continue;
+
+    const u32 salt_pos = (hook_thread_param->salt_per_pw == true) ? (u32) (hook_thread_param->pws_pos + pw_pos) : hook_thread_param->salt_pos;
+
+    module_ctx->module_hook12 (hook_thread_param->device_param, hook_thread_param->hook_extra_param, hook_thread_param->hook_salts_buf, salt_pos, pw_pos);
   }
 
   return 0;
@@ -19410,19 +19710,27 @@ HC_THREAD_FUNC hook23_thread (void *p)
   {
     wait_while_paused (status_ctx);
 
-    if (status_ctx->devices_status == STATUS_RUNNING)
-    {
-      const u32 salt_pos = (hook_thread_param->salt_per_pw == true) ? (u32) (hook_thread_param->pws_pos + pw_pos) : hook_thread_param->salt_pos;
+    // Every stop clears run_thread_level2, and a launch it cleared is not counted as progress. A pause
+    // does not clear it, so a pause that lands after the wait above still gets the hook run.
 
-      module_ctx->module_hook23 (hook_thread_param->device_param, hook_thread_param->hook_extra_param, hook_thread_param->hook_salts_buf, salt_pos, pw_pos);
+    if (status_ctx->run_thread_level2 == false)
+    {
+      hook_thread_param->skipped++;
+
+      continue;
     }
+
+    const u32 salt_pos = (hook_thread_param->salt_per_pw == true) ? (u32) (hook_thread_param->pws_pos + pw_pos) : hook_thread_param->salt_pos;
+
+    module_ctx->module_hook23 (hook_thread_param->device_param, hook_thread_param->hook_extra_param, hook_thread_param->hook_salts_buf, salt_pos, pw_pos);
   }
 
   return 0;
 }
 
 // runs the host part of hook23 for one batch of candidates, fanned out over the
-// configured hook threads
+// configured hook threads. It returns 1 when a stop made it pass over candidates, which then keep
+// whatever their hook entries held before.
 
 static int run_hook23_host (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u32 salt_pos, const u64 pws_cnt)
 {
@@ -19474,8 +19782,14 @@ static int run_hook23_host (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *devic
 
   hc_thread_wait (hook_threads_live, c_threads);
 
+  u64 skipped = 0;
+
+  for (int i = 0; i < hook_threads; i++) skipped += hook_threads_param[i].skipped;
+
   hcfree (c_threads);
   hcfree (hook_threads_param);
 
-  return 0;
+  const int rc = (skipped > 0) ? 1 : 0;
+
+  return rc;
 }

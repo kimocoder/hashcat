@@ -526,9 +526,11 @@ static int module_hash_decode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYB
 
     if ((wpa->keyver != 1) && (wpa->keyver != 2) && (wpa->keyver != 3)) return (PARSER_SALT_VALUE);
 
-    // 802.11r defines the FT key hierarchy over AES-CMAC only
+    // 802.11r takes the FT MIC with AES-CMAC. Some clients answer an M1 of key version 2 with an
+    // HMAC-SHA1 MIC instead, keyed from the same FT hierarchy. Key version 1 is refused, because a
+    // TKIP PTK of 512 bits would change the KCK and no capture shows which length such a client uses.
 
-    if ((type == 4) && (wpa->keyver != 3)) return (PARSER_SALT_VALUE);
+    if ((type == 4) && (wpa->keyver == 1)) return (PARSER_SALT_VALUE);
 
     // pke
 
@@ -797,6 +799,34 @@ static int module_hash_decode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYB
     for (int i = 0; i < 16; i++) block[i] = wpa->eapol[i + 48];
 
     md5_transform (block + 0, block + 4, block + 8, block + 12, hash);
+
+    // A frame is kept up to WPA_EAPOL_LEN_MAX bytes, and of two frames that share their first 256
+    // bytes and a MIC only one can be the frame the MIC was taken over. The rest of a longer frame
+    // therefore goes in as well.
+
+    for (u32 pos = 64; (pos * 4) < wpa->eapol_len; pos += 16)
+    {
+      for (u32 i = 0; i < 16; i++) block[i] = wpa->eapol[pos + i];
+
+      md5_transform (block + 0, block + 4, block + 8, block + 12, hash);
+    }
+
+    // An FT record derives its PTK through the mobility domain and both key holder IDs as well, so
+    // two records that differ only there are two hashes.
+
+    if (type == 4)
+    {
+      u32 ft[32];
+
+      memset (ft, 0, sizeof (ft));
+
+      memcpy (ft, wpa->pke_r0, sizeof (wpa->pke_r0));
+
+      md5_transform (ft +  0, ft +  4, ft +  8, ft + 12, hash);
+      md5_transform (ft + 16, ft + 20, ft + 24, ft + 28, hash);
+
+      md5_transform (wpa->pke_r1 + 0, wpa->pke_r1 + 4, wpa->pke_r1 + 8, wpa->pke_r1 + 12, hash);
+    }
 
     for (int i = 0; i <  2; i++) block[0 + i] = wpa->mac_ap[i];
     for (int i = 0; i <  2; i++) block[2 + i] = wpa->mac_ap[i];

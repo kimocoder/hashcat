@@ -134,6 +134,7 @@ KERNEL_FQ KERNEL_FA void m22001_comp (KERN_ATTR_TMPS_ESALT (wpa_pmk_tmp_t, wpa_t
 #define WPA_AUX4_NAME m22001_aux4
 #define WPA_AUX5_NAME m22001_aux5
 #define WPA_AUX6_NAME m22001_aux6
+#define WPA_AUX7_NAME m22001_aux7
 
 #ifdef KERNEL_STATIC
 #include M2S(INCLUDE_PATH/inc_wpa_aux.cl)
@@ -147,4 +148,5 @@ KERNEL_FQ KERNEL_FA void m22001_comp (KERN_ATTR_TMPS_ESALT (wpa_pmk_tmp_t, wpa_t
 #undef WPA_AUX4_NAME
 #undef WPA_AUX5_NAME
 #undef WPA_AUX6_NAME
+#undef WPA_AUX7_NAME
 #undef WPA_TMPS_T

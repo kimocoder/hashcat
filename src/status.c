@@ -60,8 +60,12 @@ static const double ETA_SEC_BIG_BANG = 432339120000000000.0;
 // What a run reports for a keyspace too large to state, and for a time left at or past the age of
 // the universe. It is that threshold, so both formatters show the Next Big Bang markers. It is also
 // small enough that adding it to the current time cannot leave a 64-bit time_t.
+//
+// A 32-bit time_t ends at 68 years and holds neither threshold. There this is the largest value one
+// holds instead, every estimate of 68 years or more is held at it, and both formatters show it as the
+// century markers.
 
-static const time_t ETA_SEC_UNMEASURABLE = 432339120000000000;
+static const time_t ETA_SEC_UNMEASURABLE = (sizeof (time_t) >= 8) ? (time_t) 432339120000000000 : (time_t) INT32_MAX;
 
 static char *status_get_rules_file (const hashcat_ctx_t *hashcat_ctx)
 {
@@ -694,6 +698,16 @@ static char *status_get_guess_feed (const hashcat_ctx_t *hashcat_ctx)
     return guess_base;
   }
 
+  // The mask feed is named by the mask its round is walking. global_init () runs before the first round
+  // has picked one, and --increment or a mask file moves on to another mask every round.
+
+  if (mask_feed_kind (hashcat_ctx->user_options) == MASK_FEED_MASK)
+  {
+    const mask_ctx_t *mask_ctx = hashcat_ctx->mask_ctx;
+
+    if (mask_ctx->mask != NULL) return strdup (mask_ctx->mask);
+  }
+
   // a feed that named itself during global_init () gets to say what it is generating from. One
   // that did not is named by the plugin the user asked for.
 
@@ -807,6 +821,15 @@ int status_get_guess_base_offset (const hashcat_ctx_t *hashcat_ctx)
 
   if (user_options_extra->base_source == BASE_SOURCE_FEED)
   {
+    // The mask feed runs a round per mask, the way -a 3 does, so the queue is the queue of masks.
+
+    if (mask_feed_kind (user_options) == MASK_FEED_MASK)
+    {
+      const mask_ctx_t *mask_ctx = hashcat_ctx->mask_ctx;
+
+      return mask_ctx->masks_pos + 1;
+    }
+
     // A feed handed every source at once is one entry in the queue, and it says where inside itself the
     // run has reached with its own segments instead. A feed scoped to one source per round is a real
     // queue of rounds, and the round is the position in it, so those fall through to the answer below.
@@ -855,6 +878,13 @@ int status_get_guess_base_count (const hashcat_ctx_t *hashcat_ctx)
 
   if (user_options_extra->base_source == BASE_SOURCE_FEED)
   {
+    if (mask_feed_kind (user_options) == MASK_FEED_MASK)
+    {
+      const mask_ctx_t *mask_ctx = hashcat_ctx->mask_ctx;
+
+      return mask_ctx->masks_cnt;
+    }
+
     // A feed handed every source at once is one entry in the queue, and it says where inside itself the
     // run has reached with its own segments instead. A feed scoped to one source per round is a real
     // queue of rounds, and the round is the position in it, so those fall through to the answer below.
@@ -1346,30 +1376,51 @@ u64 status_get_amplifier_cnt (const hashcat_ctx_t *hashcat_ctx)
   return 1;
 }
 
-// A run position as a base word, for everything that compares it with the lines of the feed's
-// sources. --slow-candidates expands the amplifier on the host, so there a position counts the
-// candidates of every base word.
+// A run position as a position in the feed's own keyspace, for everything that compares it with where
+// the feed's sources begin. --slow-candidates expands the amplifier on the host, so there a position
+// counts the candidates of every base word. The hybrid feed counts its words and not its mask, which
+// each round multiplies in, so there a position counts every mask value of each word.
 
 u128 status_get_base_word (const hashcat_ctx_t *hashcat_ctx, const u128 pos)
 {
-  if (hashcat_ctx->user_options->slow_candidates == false) return pos;
+  u128 word = pos;
 
-  const u64 amplifier = status_get_amplifier_cnt (hashcat_ctx);
+  if (hashcat_ctx->user_options->slow_candidates == true)
+  {
+    const u64 amplifier = status_get_amplifier_cnt (hashcat_ctx);
 
-  const u128 word = (amplifier > 1) ? (pos / amplifier) : pos;
+    if (amplifier > 1) word /= amplifier;
+  }
+
+  if (mask_feed_kind (hashcat_ctx->user_options) == MASK_FEED_HYBRID)
+  {
+    const u128 mask_cnt = hashcat_ctx->mask_ctx->feed_keyspace;
+
+    if (mask_cnt > 1) word /= mask_cnt;
+  }
 
   return word;
 }
 
-// and back, the run position of the first candidate of a base word
+// and back, the run position of the first candidate at a position of the feed's own keyspace
 
 u128 status_get_base_pos (const hashcat_ctx_t *hashcat_ctx, const u128 word)
 {
-  if (hashcat_ctx->user_options->slow_candidates == false) return word;
+  u128 pos = word;
 
-  const u64 amplifier = status_get_amplifier_cnt (hashcat_ctx);
+  if (mask_feed_kind (hashcat_ctx->user_options) == MASK_FEED_HYBRID)
+  {
+    const u128 mask_cnt = hashcat_ctx->mask_ctx->feed_keyspace;
 
-  const u128 pos = (amplifier > 1) ? (word * amplifier) : word;
+    if (mask_cnt > 1) pos *= mask_cnt;
+  }
+
+  if (hashcat_ctx->user_options->slow_candidates == true)
+  {
+    const u64 amplifier = status_get_amplifier_cnt (hashcat_ctx);
+
+    if (amplifier > 1) pos *= amplifier;
+  }
 
   return pos;
 }
@@ -1480,9 +1531,10 @@ char *status_get_time_started_relative (const hashcat_ctx_t *hashcat_ctx)
 
 // --stdin-count counts lines, and a line is a base word, so it is amplified the way every other base
 // word count is. Both multiplications are checked because the count is whatever the user typed, and
-// a wrapped total would read as a percentage rather than as no hint at all.
+// a wrapped total would read as a percentage rather than as no hint at all. They are made in 128 bits,
+// as the keyspace they stand in for is, so a hint times the rules and the salts can pass 2^64.
 
-static u64 status_get_stdin_count_words (const hashcat_ctx_t *hashcat_ctx)
+static u128 status_get_stdin_count_words (const hashcat_ctx_t *hashcat_ctx)
 {
   const user_options_t       *user_options       = hashcat_ctx->user_options;
   const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
@@ -1493,24 +1545,24 @@ static u64 status_get_stdin_count_words (const hashcat_ctx_t *hashcat_ctx)
 
   const u64 amplifier = user_options_extra_amplifier ((hashcat_ctx_t *) hashcat_ctx);
 
-  if (overflow_check_u64_mul (user_options->stdin_count, amplifier) == true) return 0;
+  if (overflow_check_u128_mul (user_options->stdin_count, amplifier) == true) return 0;
 
-  const u64 stdin_count_words = user_options->stdin_count * amplifier;
+  const u128 stdin_count_words = (u128) user_options->stdin_count * amplifier;
 
   return stdin_count_words;
 }
 
-static u64 status_get_stdin_count_end (const hashcat_ctx_t *hashcat_ctx)
+static u128 status_get_stdin_count_end (const hashcat_ctx_t *hashcat_ctx)
 {
   const hashes_t *hashes = hashcat_ctx->hashes;
 
-  const u64 stdin_count_words = status_get_stdin_count_words (hashcat_ctx);
+  const u128 stdin_count_words = status_get_stdin_count_words (hashcat_ctx);
 
   if (stdin_count_words == 0) return 0;
 
-  if (overflow_check_u64_mul (stdin_count_words, hashes->salts_cnt) == true) return 0;
+  if (overflow_check_u128_mul (stdin_count_words, hashes->salts_cnt) == true) return 0;
 
-  const u64 stdin_count_end = stdin_count_words * hashes->salts_cnt;
+  const u128 stdin_count_end = stdin_count_words * hashes->salts_cnt;
 
   // A --skip at or past the hint leaves nothing to measure against, and the figures relative to the
   // skip would wrap.
@@ -1522,7 +1574,7 @@ static u64 status_get_stdin_count_end (const hashcat_ctx_t *hashcat_ctx)
 
 bool status_get_stdin_count_exceeded (const hashcat_ctx_t *hashcat_ctx)
 {
-  const u64 stdin_count_end = status_get_stdin_count_end (hashcat_ctx);
+  const u128 stdin_count_end = status_get_stdin_count_end (hashcat_ctx);
 
   if (stdin_count_end == 0) return false;
 
@@ -1533,20 +1585,89 @@ bool status_get_stdin_count_exceeded (const hashcat_ctx_t *hashcat_ctx)
   return exceeded;
 }
 
-// What one base word is worth on the device, as the run addresses it.
-// user_options_extra_amplifier () has answered that for every other caller since the amplifying
-// feeds arrived, and this file carried three hand-rolled copies of it. The PCFG arm had to be added
-// to each of the three separately.
+// What the first base_words base words are worth on the device, as the run addresses them.
+// user_options_extra_base_cands () answers that for every caller that books a position, and this file
+// once carried three hand-rolled copies of it. The PCFG arm had to be added to each of the three
+// separately.
 
 static u128 status_candidates_per_salt (const hashcat_ctx_t *hashcat_ctx, const u128 base_words, bool *overflow)
 {
-  const u64 amplifier = user_options_extra_amplifier ((hashcat_ctx_t *) hashcat_ctx);
-
-  if (overflow_check_u128_mul (base_words, amplifier) == true) *overflow = true;
-
-  const u128 candidates = base_words * amplifier;
+  const u128 candidates = user_options_extra_base_cands ((hashcat_ctx_t *) hashcat_ctx, base_words, overflow);
 
   return candidates;
+}
+
+// How far the salt furthest along has got, in candidates from the start of the keyspace. Salts are
+// worked side by side over the same candidates and a cracked salt stops counting, so the count of the
+// one in front is how much of the stream has been through the devices.
+
+static u128 status_progress_lead_per_salt (const hashcat_ctx_t *hashcat_ctx)
+{
+  const hashes_t     *hashes     = hashcat_ctx->hashes;
+  const status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
+
+  u128 lead = 0;
+
+  for (u32 salt_pos = 0; salt_pos < hashes->salts_cnt; salt_pos++)
+  {
+    const u128 all = status_ctx->words_progress_done[salt_pos]
+                   + status_ctx->words_progress_rejected[salt_pos]
+                   + status_ctx->words_progress_restored[salt_pos];
+
+    lead = MAX (lead, all);
+  }
+
+  return lead;
+}
+
+// The candidates a --limit window holds for one salt on the device engine, measured from the run.
+//
+// The engine books each launch at what its cells really held, but the limit counts base words, and the
+// mean cell that would turn one into the other is the mean of the whole keyspace. A window is rarely
+// that mean. The first million base words of the default grammar average 4829 candidates against a
+// mean of 2740, so a run passed its own total a little over half way through and showed 100% from
+// there on, while the time left wrapped to the Next Big Bang. The first billion average 2475, and
+// that run ended Exhausted at 90%.
+//
+// So the window is sized by the candidates done over the base words they came from. The furthest
+// point a device has finished cannot pass the end of the window, so the size never falls below what
+// has been done, and it is exact once the window is. The skip comes off at the mean cell, because that
+// is what the progress passed over was booked at. Zero means there is nothing to measure, and the
+// caller falls back to the mean cell.
+
+static u128 status_window_measured (const hashcat_ctx_t *hashcat_ctx, const u128 window_end)
+{
+  const status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
+
+  const u128 window_start = MIN (status_ctx->words_skip, window_end);
+
+  const u128 furthest = MIN (status_get_words_cur_furthest (hashcat_ctx), window_end);
+
+  if (window_start >= furthest) return 0;
+
+  bool overflow = false;
+
+  const u128 skipped = status_candidates_per_salt (hashcat_ctx, window_start, &overflow);
+
+  if (overflow == true) return 0;
+
+  const u128 lead = status_progress_lead_per_salt (hashcat_ctx);
+
+  if (skipped >= lead) return 0;
+
+  const u128 done_cnt   = lead - skipped;
+  const u128 done_words = furthest - window_start;
+  const u128 all_words  = window_end - window_start;
+
+  if (overflow_check_u128_mul (done_cnt, all_words) == true) return 0;
+
+  const u128 window_cnt = (done_cnt * all_words) / done_words;
+
+  if (overflow_check_u128_add (skipped, window_cnt) == true) return 0;
+
+  const u128 measured = skipped + window_cnt;
+
+  return measured;
 }
 
 // The keyspace one salt is measured against, in candidates. Without --limit that is words_cnt, which
@@ -1555,11 +1676,23 @@ static u128 status_candidates_per_salt (const hashcat_ctx_t *hashcat_ctx, const 
 
 static u128 status_end_per_salt (const hashcat_ctx_t *hashcat_ctx, bool *overflow)
 {
-  const status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
+  const status_ctx_t         *status_ctx         = hashcat_ctx->status_ctx;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
 
   if (status_ctx->words_limit)
   {
     const u128 base_words = MIN (status_ctx->words_limit, status_ctx->words_base);
+
+    // A feed that counts its own cells sizes the window exactly, so only the others are measured.
+
+    const bool exact = user_options_extra_base_cands_exact (hashcat_ctx);
+
+    if ((user_options_extra->attack_kern == ATTACK_KERN_PCFG) && (exact == false))
+    {
+      const u128 measured = status_window_measured (hashcat_ctx, base_words);
+
+      if (measured > 0) return measured;
+    }
 
     const u128 candidates = status_candidates_per_salt (hashcat_ctx, base_words, overflow);
 
@@ -1684,14 +1817,17 @@ static u128 status_end_relative_skip (const hashcat_ctx_t *hashcat_ctx, bool *ov
 }
 
 // An estimate at or past the age of the universe is shown as the Next Big Bang and needs no figure of
-// its own. Every value below that fits a u64, and a 64-bit time_t through it. The seconds are worked
-// out as a double, because a u64 of milliseconds runs out at about 585 million years.
+// its own. Every value below that fits a u64, and a 64-bit time_t through it. A 32-bit time_t holds 68
+// years, and a longer estimate there is held at ETA_SEC_UNMEASURABLE rather than wrapped. The seconds
+// are worked out as a double, because a u64 of milliseconds runs out at about 585 million years.
 
 static time_t status_msec_to_sec (const double msec)
 {
   const double sec_f = msec / 1000;
 
   if (sec_f >= ETA_SEC_BIG_BANG) return ETA_SEC_UNMEASURABLE;
+
+  if ((sizeof (time_t) < 8) && (sec_f >= (double) INT32_MAX)) return ETA_SEC_UNMEASURABLE;
 
   const u64 sec_u64 = (u64) sec_f;
 
@@ -1738,6 +1874,13 @@ time_t status_get_sec_etc (const hashcat_ctx_t *hashcat_ctx)
 
       if ((progress_end_relative_skip) > 0 && (hashes_msec_all > 0))
       {
+        // A total behind the work done is an estimate that came up short. The device engine still makes
+        // one after --skip or a restore without --limit when its feed cannot count its own cells,
+        // because the part passed over is then booked at the mean cell. No time left can be told from
+        // it, and the subtraction would wrap to a figure past the age of the universe.
+
+        if (progress_cur_relative_skip >= progress_end_relative_skip) return 0;
+
         const u128 progress_left_relative_skip = progress_end_relative_skip - progress_cur_relative_skip;
 
         // The work ignored can be more than the work left, and there is then no estimate to give.
@@ -1901,6 +2044,13 @@ static char *status_format_time_estimated_absolute (const time_t sec_etc)
   {
     etc = (char *) ETA_ABSOLUTE_CENTURY;
   }
+  else if ((sizeof (time_t) < 8) && (sec_etc > (INT32_MAX - now)))
+  {
+    // A 32-bit time_t ends in January 2038, so a later date takes the century marker early, the
+    // estimates held at ETA_SEC_UNMEASURABLE among them.
+
+    etc = (char *) ETA_ABSOLUTE_CENTURY;
+  }
   else if (overflow_check_u64_add (now, sec_etc) == true)
   {
     etc = (char *) ETA_ABSOLUTE_CENTURY;
@@ -1946,11 +2096,14 @@ static char *status_format_time_estimated_relative (const hashcat_ctx_t *hashcat
 
   char *display = (char *) hcmalloc (HCBUFSIZ_TINY);
 
+  // On a 64-bit time_t ETA_SEC_UNMEASURABLE is the Big Bang marker. On a 32-bit one it is every
+  // estimate of 68 years or more, and the century marker is the one it takes early.
+
   if ((double) sec_etc >= ETA_SEC_BIG_BANG)
   {
     snprintf (display, HCBUFSIZ_TINY, "%s", ETA_RELATIVE_MAX_EXCEEDED);
   }
-  else if ((double) sec_etc >= ETA_SEC_CENTURY)
+  else if (((double) sec_etc >= ETA_SEC_CENTURY) || (sec_etc >= ETA_SEC_UNMEASURABLE))
   {
     snprintf (display, HCBUFSIZ_TINY, "%s", ETA_RELATIVE_CENTURY);
   }
@@ -2208,7 +2361,9 @@ u128 status_get_progress_ignore (const hashcat_ctx_t *hashcat_ctx)
                      + status_ctx->words_progress_rejected[salt_pos]
                      + status_ctx->words_progress_restored[salt_pos];
 
-      const u128 left = words_cnt - all;
+      // The total can be an estimate a salt is already past, and nothing of that salt is left then.
+
+      const u128 left = (words_cnt > all) ? (words_cnt - all) : 0;
 
       progress_ignore += left;
     }
@@ -2366,7 +2521,8 @@ double status_get_hashes_msec_dev_benchmark (const hashcat_ctx_t *hashcat_ctx, c
     // The fastest launches stand for the device when every launch does the same work, as with the one
     // hash of the benchmark. The salts of a list take turns in the speed ring and can cost different
     // amounts, so there the fastest launches are only the cheapest salts, and every launch counts. A
-    // device that tests every salt in one launch does the same work in each of them.
+    // device that tests many salts in one launch runs every launch at the same rate, whatever the size
+    // of its group of salts.
 
     const bool salts_take_turns = (salts_in_turn (hashcat_ctx) > 1) && (device_param->salt_sweep == false);
 
@@ -2905,12 +3061,33 @@ static u32 curve_floor_edge (const cpt_ctx_t *cpt_ctx, const u32 from, const u32
   return keep;
 }
 
+// The fit as the status view reads it out of cpt_ctx. The search for the floor takes tens of passes
+// over the points, so it fills one of these first, and status_curve_sample () publishes it whole.
+
+typedef struct curve_fit
+{
+  u32    never;
+  double inter;
+  double slope;
+  bool   have;
+
+  double s;
+  double xbar;
+  double sxx;
+  int    n;
+
+  bool   bounded;
+
+  u32    never_lo;
+  u32    never_hi;
+
+} curve_fit_t;
+
 // Returns false when there is not enough curve to fit anything.
 
-static bool curve_fit (cpt_ctx_t *cpt_ctx, const u32 remaining)
+static bool curve_fit (const cpt_ctx_t *cpt_ctx, const u32 remaining, curve_fit_t *fit)
 {
-  cpt_ctx->curve_have    = false;
-  cpt_ctx->curve_bounded = false;
+  memset (fit, 0, sizeof (curve_fit_t));
 
   if (remaining == 0) return false;
 
@@ -2924,14 +3101,14 @@ static bool curve_fit (cpt_ctx_t *cpt_ctx, const u32 remaining)
 
   if (f.ok == false) return false;
 
-  cpt_ctx->curve_never = never;
-  cpt_ctx->curve_inter = f.inter;
-  cpt_ctx->curve_slope = f.slope;
-  cpt_ctx->curve_s     = f.s;
-  cpt_ctx->curve_xbar  = f.xbar;
-  cpt_ctx->curve_sxx   = f.sxx;
-  cpt_ctx->curve_n     = f.n;
-  cpt_ctx->curve_have  = true;
+  fit->never = never;
+  fit->inter = f.inter;
+  fit->slope = f.slope;
+  fit->s     = f.s;
+  fit->xbar  = f.xbar;
+  fit->sxx   = f.sxx;
+  fit->n     = f.n;
+  fit->have  = true;
 
   // The band the floor could be anywhere in. One more parameter than the line costs one degree of
   // freedom, and a fit inside that much of the best one is a fit this data cannot tell apart from
@@ -2944,19 +3121,19 @@ static bool curve_fit (cpt_ctx_t *cpt_ctx, const u32 remaining)
 
   if (f.n <= 3)
   {
-    cpt_ctx->curve_never_lo = 0;
-    cpt_ctx->curve_never_hi = remaining - 1;
+    fit->never_lo = 0;
+    fit->never_hi = remaining - 1;
 
     return true;
   }
 
-  cpt_ctx->curve_never_lo = never;
-  cpt_ctx->curve_never_hi = never;
-  cpt_ctx->curve_bounded  = true;
+  fit->never_lo = never;
+  fit->never_hi = never;
+  fit->bounded  = true;
 
   const double worst = f.sse * (1.0 + (1.0 / (double) (f.n - 3)));
 
-  cpt_ctx->curve_never_hi = curve_floor_edge (cpt_ctx, never, remaining - 1, worst);
+  fit->never_hi = curve_floor_edge (cpt_ctx, never, remaining - 1, worst);
 
   // Downwards the same bisection runs with the ends swapped, so it is written out rather than
   // folded into one function with a direction flag.
@@ -2964,7 +3141,7 @@ static bool curve_fit (cpt_ctx_t *cpt_ctx, const u32 remaining)
   u32 lo = 0;
   u32 hi = never;
 
-  cpt_ctx->curve_never_lo = never;
+  fit->never_lo = never;
 
   while (true)
   {
@@ -2978,7 +3155,7 @@ static bool curve_fit (cpt_ctx_t *cpt_ctx, const u32 remaining)
 
     if ((g.ok == true) && (g.sse <= worst))
     {
-      cpt_ctx->curve_never_lo = mid;
+      fit->never_lo = mid;
 
       hi = mid;
     }
@@ -2994,12 +3171,12 @@ static bool curve_fit (cpt_ctx_t *cpt_ctx, const u32 remaining)
   // the band around it was a single digest wide, and both lines then reported a list that stops at
   // 4110 digests against the 5386 it went on to reach.
 
-  if (cpt_ctx->curve_never_lo >= cpt_ctx->curve_never_hi)
+  if (fit->never_lo >= fit->never_hi)
   {
-    cpt_ctx->curve_never_lo = 0;
-    cpt_ctx->curve_never_hi = remaining - 1;
+    fit->never_lo = 0;
+    fit->never_hi = remaining - 1;
 
-    cpt_ctx->curve_bounded = false;
+    fit->bounded = false;
   }
 
   return true;
@@ -3013,8 +3190,8 @@ static bool curve_fit (cpt_ctx_t *cpt_ctx, const u32 remaining)
 
 void status_curve_sample (hashcat_ctx_t *hashcat_ctx)
 {
-  cpt_ctx_t          *cpt_ctx    = hashcat_ctx->cpt_ctx;
-  const status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
+  cpt_ctx_t    *cpt_ctx    = hashcat_ctx->cpt_ctx;
+  status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
 
   if (cpt_ctx->enabled == false) return;
   if (status_ctx->accessible == false) return;
@@ -3028,24 +3205,12 @@ void status_curve_sample (hashcat_ctx_t *hashcat_ctx)
     if (progress <= cpt_ctx->curve_buf[cpt_ctx->curve_cnt - 1].progress) return;
   }
 
-  if (cpt_ctx->curve_cnt == CURVE_SAMPLES)
-  {
-    for (int i = 0; i < (CURVE_SAMPLES / 2); i++)
-    {
-      cpt_ctx->curve_buf[i] = cpt_ctx->curve_buf[i * 2];
-    }
-
-    cpt_ctx->curve_cnt = CURVE_SAMPLES / 2;
-  }
-
   const u32 digests_cnt  = status_get_digests_cnt  (hashcat_ctx);
   const u32 digests_done = status_get_digests_done (hashcat_ctx);
 
   if (digests_done > digests_cnt) return;
 
   const u32 remaining = digests_cnt - digests_done;
-
-  cpt_ctx->curve_total = digests_cnt;
 
   // A list carrying cracks in from a potfile is not on its curve until this run cracks one of its
   // own, because until then the remainder it reports was reached by candidates somebody else spent.
@@ -3059,20 +3224,74 @@ void status_curve_sample (hashcat_ctx_t *hashcat_ctx)
     if (digests_done <= digests_done_pot) on_curve = false;
   }
 
+  const double msec_real = status_get_msec_real (hashcat_ctx);
+
+  // The status view reads the points and the fit under mux_display, on the keypress thread and on the
+  // main thread at the end of a round, so they change only under it as well. The search for the floor
+  // takes tens of passes over the points, so the fit runs outside the lock and is published whole. A
+  // view in the middle of the search would read a band of no width, which the rest of the search then
+  // widens.
+
+  hc_thread_mutex_lock (status_ctx->mux_display);
+
+  if (cpt_ctx->curve_cnt == CURVE_SAMPLES)
+  {
+    for (int i = 0; i < (CURVE_SAMPLES / 2); i++)
+    {
+      cpt_ctx->curve_buf[i] = cpt_ctx->curve_buf[i * 2];
+    }
+
+    cpt_ctx->curve_cnt = CURVE_SAMPLES / 2;
+  }
+
+  cpt_ctx->curve_total = digests_cnt;
+
   cpt_ctx->curve_buf[cpt_ctx->curve_cnt].progress  = progress;
   cpt_ctx->curve_buf[cpt_ctx->curve_cnt].remaining = remaining;
-  cpt_ctx->curve_buf[cpt_ctx->curve_cnt].when      = time (NULL);
+  cpt_ctx->curve_buf[cpt_ctx->curve_cnt].msec_real = msec_real;
   cpt_ctx->curve_buf[cpt_ctx->curve_cnt].on_curve  = on_curve;
 
   cpt_ctx->curve_cnt++;
 
-  curve_fit (cpt_ctx, remaining);
+  const int curve_cnt = cpt_ctx->curve_cnt;
+
+  hc_thread_mutex_unlock (status_ctx->mux_display);
+
+  // Only this thread adds points, so the ones the fit reads hold still.
+
+  curve_fit_t fit;
+
+  curve_fit (cpt_ctx, remaining, &fit);
+
+  hc_thread_mutex_lock (status_ctx->mux_display);
+
+  // A round that started meanwhile has cleared the points, and this fit is of the round before it.
+
+  if (cpt_ctx->curve_cnt == curve_cnt)
+  {
+    cpt_ctx->curve_never    = fit.never;
+    cpt_ctx->curve_inter    = fit.inter;
+    cpt_ctx->curve_slope    = fit.slope;
+    cpt_ctx->curve_have     = fit.have;
+    cpt_ctx->curve_s        = fit.s;
+    cpt_ctx->curve_xbar     = fit.xbar;
+    cpt_ctx->curve_sxx      = fit.sxx;
+    cpt_ctx->curve_n        = fit.n;
+    cpt_ctx->curve_bounded  = fit.bounded;
+    cpt_ctx->curve_never_lo = fit.never_lo;
+    cpt_ctx->curve_never_hi = fit.never_hi;
+  }
+
+  hc_thread_mutex_unlock (status_ctx->mux_display);
 }
 
 // The candidates a second the run has achieved, over its whole span. A window would be a choice of
 // window, and the span is what the run has actually done. It lags a speed that is still climbing,
 // which makes the conversion conservative, and the conversion is the only part of the outlook that
 // knows about time at all.
+//
+// The span is measured on the clock of the attack, which stops while the run is paused. A pause
+// spends no candidates, and on the wall clock it would lower the rate until the run had made up for it.
 
 static double curve_rate (const cpt_ctx_t *cpt_ctx)
 {
@@ -3081,12 +3300,12 @@ static double curve_rate (const cpt_ctx_t *cpt_ctx)
   const curve_point_t *first = &cpt_ctx->curve_buf[0];
   const curve_point_t *last  = &cpt_ctx->curve_buf[cpt_ctx->curve_cnt - 1];
 
-  const time_t span = last->when - first->when;
+  const double span = (last->msec_real - first->msec_real) / 1000;
 
   if (span <= 0) return 0;
   if (last->progress <= first->progress) return 0;
 
-  const double rate = (double) (last->progress - first->progress) / (double) span;
+  const double rate = (double) (last->progress - first->progress) / span;
 
   return rate;
 }
@@ -3237,6 +3456,21 @@ double status_get_recovered_limit_percent (const hashcat_ctx_t *hashcat_ctx)
   return percent;
 }
 
+// One projection of the Recovered/Time line. Zero is curve_project () saying it has nothing worth
+// saying, which is not a forecast of no digests at all.
+
+static void status_est_format (char *buf, const size_t buf_size, const int est)
+{
+  if (est > 0)
+  {
+    snprintf (buf, buf_size, "%d", est);
+
+    return;
+  }
+
+  snprintf (buf, buf_size, "N/A");
+}
+
 char *status_get_cpt (const hashcat_ctx_t *hashcat_ctx)
 {
   char *cpt;
@@ -3258,27 +3492,25 @@ char *status_get_cpt (const hashcat_ctx_t *hashcat_ctx)
   // available through status_get_cpt_avg_min () and the two multiplied out forms through _hour () and
   // _day ().
 
-  const int est_min  = status_get_recovered_est_min  (hashcat_ctx);
-  const int est_hour = status_get_recovered_est_hour (hashcat_ctx);
-  const int est_day  = status_get_recovered_est_day  (hashcat_ctx);
+  // Each window passes or fails the test in curve_project () on its own, so each one says N/A for
+  // itself. Following the minute for all three would hide an hour and a day that pass behind a minute
+  // that does not, and print a window that does not pass as a total of 0.
 
-  if (est_min > 0)
-  {
-    hc_asprintf (&cpt, "CUR:%d,%d,%d EST:%d,%d,%d (Min,Hour,Day)",
-      cpt_cur_min,
-      cpt_cur_hour,
-      cpt_cur_day,
-      est_min,
-      est_hour,
-      est_day);
-  }
-  else
-  {
-    hc_asprintf (&cpt, "CUR:%d,%d,%d EST:N/A,N/A,N/A (Min,Hour,Day)",
-      cpt_cur_min,
-      cpt_cur_hour,
-      cpt_cur_day);
-  }
+  char est_min[16];
+  char est_hour[16];
+  char est_day[16];
+
+  status_est_format (est_min,  sizeof (est_min),  status_get_recovered_est_min  (hashcat_ctx));
+  status_est_format (est_hour, sizeof (est_hour), status_get_recovered_est_hour (hashcat_ctx));
+  status_est_format (est_day,  sizeof (est_day),  status_get_recovered_est_day  (hashcat_ctx));
+
+  hc_asprintf (&cpt, "CUR:%d,%d,%d EST:%s,%s,%s (Min,Hour,Day)",
+    cpt_cur_min,
+    cpt_cur_hour,
+    cpt_cur_day,
+    est_min,
+    est_hour,
+    est_day);
 
   return cpt;
 }
@@ -4147,8 +4379,13 @@ int status_ctx_init (hashcat_ctx_t *hashcat_ctx)
 
   hc_thread_mutex_init (status_ctx->mux_dispatcher);
   hc_thread_mutex_init (status_ctx->mux_counter);
-  hc_thread_mutex_init (status_ctx->mux_display);
   hc_thread_mutex_init (status_ctx->mux_hwmon);
+
+  // The event callback runs with mux_display held, for a crack and for a status refresh, and a
+  // program that embeds the library may pause or resume from it. hashcat_session_pause () and
+  // hashcat_session_resume () take mux_display as well, so the same thread locks it a second time.
+
+  hc_thread_mutex_init_recursive (status_ctx->mux_display);
 
   return 0;
 }

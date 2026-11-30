@@ -343,7 +343,11 @@ void seek_apply (hashcat_ctx_t *hashcat_ctx)
 
   hc_thread_mutex_unlock (status_ctx->mux_dispatcher);
 
-  const u64 amplifier = user_options_extra_amplifier (hashcat_ctx);
+  // A target past what a u128 of candidates holds cannot be reached, see the feed check in hashcat.c.
+
+  bool overflow = false;
+
+  const u128 restored = user_options_extra_base_cands (hashcat_ctx, target, &overflow);
 
   hc_thread_mutex_lock (status_ctx->mux_counter);
 
@@ -351,7 +355,7 @@ void seek_apply (hashcat_ctx_t *hashcat_ctx)
   {
     status_ctx->words_progress_done[salt_pos]     = 0;
     status_ctx->words_progress_rejected[salt_pos] = 0;
-    status_ctx->words_progress_restored[salt_pos] = target * amplifier;
+    status_ctx->words_progress_restored[salt_pos] = restored;
   }
 
   hc_thread_mutex_unlock (status_ctx->mux_counter);
@@ -671,7 +675,8 @@ static bool bypass_to_next_source (hashcat_ctx_t *hashcat_ctx)
 
   hc_thread_mutex_unlock (status_ctx->mux_dispatcher);
 
-  // The segment table counts lines, and under --slow-candidates a run position counts candidates.
+  // The segment table counts the feed's own positions, and a run position can count more than that:
+  // every candidate under --slow-candidates, every mask value under the hybrid feed.
 
   const u128 words_off = status_get_base_word (hashcat_ctx, run_off);
 
@@ -705,6 +710,10 @@ static bool bypass_to_next_source (hashcat_ctx_t *hashcat_ctx)
 int bypass (hashcat_ctx_t *hashcat_ctx)
 {
   status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
+
+  // a session that has cracked every hash is already ending, and the bypass would overwrite that
+
+  if (status_ctx->devices_status == STATUS_CRACKED) return -1;
 
   if (bypass_to_next_source (hashcat_ctx) == true) return 0;
 

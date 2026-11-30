@@ -123,7 +123,6 @@ static const module_alias_t MODULE_ALIASES[] =
   { 34500, 40077 },
   { 35000, 40078 },
   { 35700, 40079 },
-  { 36500, 40080 },
   { 37300, 40081 },
   { 37301, 40082 },
 };
@@ -168,18 +167,17 @@ bool module_load (hashcat_ctx_t *hashcat_ctx, module_ctx_t *module_ctx, const u3
     event_log_warning (hashcat_ctx, NULL);
   }
 
-  module_ctx->module_handle = hc_dlopen (module_file);
+  // A module built against another plugin interface is not loaded at all, see hc_dlplugin_abi ().
+
+  const int plugin_abi = hc_dlplugin_abi (module_file);
+
+  const bool other_abi = (plugin_abi != -1) && (plugin_abi != HC_PLUGIN_ABI_VERSION);
+
+  module_ctx->module_handle = (other_abi == true) ? NULL : hc_dlopen (module_file);
 
   if (module_ctx->module_handle == NULL)
   {
-    // a plugin built against an interface this core no longer carries is the usual reason, and the
-    // file says which one it was built against, so that is reported rather than the loader's own
-    // words. The Unix loader names the symbol it could not resolve. The Windows loader says only
-    // that a procedure was not found, which reads as a broken install.
-
-    const int plugin_abi = hc_dlplugin_abi (module_file);
-
-    if ((plugin_abi != -1) && (plugin_abi != HC_PLUGIN_ABI_VERSION))
+    if (other_abi == true)
     {
       event_log_error (hashcat_ctx, "Module %s was built for plugin interface %d, this hashcat provides %d", module_file, plugin_abi, HC_PLUGIN_ABI_VERSION);
     }
@@ -810,11 +808,12 @@ int hashconfig_init (hashcat_ctx_t *hashcat_ctx)
     hashconfig->bridge_type |= BRIDGE_TYPE_LAUNCH_LOOP2;
   }
 
-  // selftest bridge update
+  // selftest bridge update. Both hooks are optional. One the bridge left alone is NULL until the
+  // bridge is loaded and BRIDGE_DEFAULT after that, see bridge_ctx_defaults ().
   if (hashconfig->bridge_type & BRIDGE_TYPE_UPDATE_SELFTEST)
   {
-    if (bridge_ctx->st_update_hash) hashconfig->st_hash = bridge_ctx->st_update_hash (hashcat_ctx, bridge_ctx->platform_context);
-    if (bridge_ctx->st_update_pass) hashconfig->st_pass = bridge_ctx->st_update_pass (hashcat_ctx, bridge_ctx->platform_context);
+    if ((bridge_ctx->st_update_hash != NULL) && (bridge_ctx->st_update_hash != BRIDGE_DEFAULT)) hashconfig->st_hash = bridge_ctx->st_update_hash (hashcat_ctx, bridge_ctx->platform_context);
+    if ((bridge_ctx->st_update_pass != NULL) && (bridge_ctx->st_update_pass != BRIDGE_DEFAULT)) hashconfig->st_pass = bridge_ctx->st_update_pass (hashcat_ctx, bridge_ctx->platform_context);
   }
 
   return 0;

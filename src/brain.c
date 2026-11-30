@@ -21,6 +21,7 @@
 #include "memory.h"
 #include "interface.h"
 #include "module_options.h"
+#include "mpsp.h"
 #include "brain.h"
 
 static bool keep_running = true;
@@ -213,10 +214,100 @@ u32 brain_compute_session (hashcat_ctx_t *hashcat_ctx)
   return session;
 }
 
+// What a mask attack is besides its work arguments: the mask the round is walking, and every option
+// that changes what that mask produces or in what order. A mask walked through a feed needs the same,
+// because its work arguments only name the queue the masks come from.
+
+static void brain_compute_attack_mask (paw64_ctx_t *state, const hashcat_ctx_t *hashcat_ctx)
+{
+  const mask_ctx_t     *mask_ctx     = hashcat_ctx->mask_ctx;
+  const user_options_t *user_options = hashcat_ctx->user_options;
+
+  const char *mask = mask_ctx->mask;
+
+  paw64_update (state, mask, strlen (mask));
+
+  const int hex_charset = user_options->hex_charset;
+
+  paw64_update (state, &hex_charset, sizeof (hex_charset));
+
+  const int markov_classic   = user_options->markov_classic;
+  const int markov           = user_options->markov;
+  const int markov_inverse   = user_options->markov_inverse;
+  const int markov_threshold = user_options->markov_threshold;
+
+  paw64_update (state, &markov_classic,   sizeof (markov_classic));
+  paw64_update (state, &markov,           sizeof (markov));
+  paw64_update (state, &markov_inverse,   sizeof (markov_inverse));
+  paw64_update (state, &markov_threshold, sizeof (markov_threshold));
+
+  if (user_options->markov_hcstat2)
+  {
+    const char *markov_hcstat2 = filename_from_filepath (user_options->markov_hcstat2);
+
+    paw64_update (state, markov_hcstat2, strlen (markov_hcstat2));
+  }
+
+  if (user_options->custom_charset_1)
+  {
+    const char *custom_charset_1 = user_options->custom_charset_1;
+
+    paw64_update (state, custom_charset_1, strlen (custom_charset_1));
+  }
+
+  if (user_options->custom_charset_2)
+  {
+    const char *custom_charset_2 = user_options->custom_charset_2;
+
+    paw64_update (state, custom_charset_2, strlen (custom_charset_2));
+  }
+
+  if (user_options->custom_charset_3)
+  {
+    const char *custom_charset_3 = user_options->custom_charset_3;
+
+    paw64_update (state, custom_charset_3, strlen (custom_charset_3));
+  }
+
+  if (user_options->custom_charset_4)
+  {
+    const char *custom_charset_4 = user_options->custom_charset_4;
+
+    paw64_update (state, custom_charset_4, strlen (custom_charset_4));
+  }
+
+  if (user_options->custom_charset_5)
+  {
+    const char *custom_charset_5 = user_options->custom_charset_5;
+
+    paw64_update (state, custom_charset_5, strlen (custom_charset_5));
+  }
+
+  if (user_options->custom_charset_6)
+  {
+    const char *custom_charset_6 = user_options->custom_charset_6;
+
+    paw64_update (state, custom_charset_6, strlen (custom_charset_6));
+  }
+
+  if (user_options->custom_charset_7)
+  {
+    const char *custom_charset_7 = user_options->custom_charset_7;
+
+    paw64_update (state, custom_charset_7, strlen (custom_charset_7));
+  }
+
+  if (user_options->custom_charset_8)
+  {
+    const char *custom_charset_8 = user_options->custom_charset_8;
+
+    paw64_update (state, custom_charset_8, strlen (custom_charset_8));
+  }
+}
+
 u32 brain_compute_attack (hashcat_ctx_t *hashcat_ctx)
 {
   const hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
-  const mask_ctx_t           *mask_ctx           = hashcat_ctx->mask_ctx;
   const straight_ctx_t       *straight_ctx       = hashcat_ctx->straight_ctx;
   const user_options_t       *user_options       = hashcat_ctx->user_options;
   const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
@@ -246,15 +337,26 @@ u32 brain_compute_attack (hashcat_ctx_t *hashcat_ctx)
   // --skip used to be left out here, but by accident: it was cleared as soon as the first round had
   // taken it, which was long before this ran.
 
-  // Both are truncated to 32 bits here, so two attacks whose --skip differs only above 2^32 get the
-  // same identity, and a --skip past 2^31 is hashed as a negative number. Widening these two would
-  // give every attack that has ever run a new identity, so they stay at 32 bits.
+  // The low 32 bits of each go in as an int, which is how every identity so far was built, so an
+  // attack whose --skip and --limit fit in 32 bits keeps the identity it always had. What lies above
+  // them goes in only when there is any, as four u64 halves whatever width a u128 has, so two attacks
+  // whose --skip or --limit differ only above 2^32 are no longer one.
 
   const int skip  = (int) u128_lo (user_options->skip);
   const int limit = (int) u128_lo (user_options->limit);
 
   paw64_update (&state, &skip,  sizeof (skip));
   paw64_update (&state, &limit, sizeof (limit));
+
+  const u128 skip_hi  = user_options->skip  >> 32;
+  const u128 limit_hi = user_options->limit >> 32;
+
+  if ((skip_hi != 0) || (limit_hi != 0))
+  {
+    const u64 hi[4] = { u128_lo (skip_hi), u128_hi (skip_hi), u128_lo (limit_hi), u128_hi (limit_hi) };
+
+    paw64_update (&state, hi, sizeof (hi));
+  }
 
   // A range is a pair of positions, and what a position counts is not the same on both producers. The
   // slow path walks candidates, so one position is one candidate. The device-side path walks base
@@ -387,6 +489,12 @@ u32 brain_compute_attack (hashcat_ctx_t *hashcat_ctx)
     // the same attack and refuse the second one as already done.
 
     paw64_update (&state, straight_ctx->kernel_rules_buf, straight_ctx->kernel_rules_cnt * sizeof (kernel_rule_t));
+
+    // -a 3 and the hybrid modes given rules walk their masks through a feed, one mask per round, and
+    // the work arguments above name only the queue. Without the round's own mask every round is the
+    // same attack, and the brain refuses the start of each later mask as covered by the first.
+
+    if (mask_is_feed (user_options) == true) brain_compute_attack_mask (&state, hashcat_ctx);
   }
   else if (user_options->attack_mode == ATTACK_MODE_STRAIGHT)
   {
@@ -441,86 +549,7 @@ u32 brain_compute_attack (hashcat_ctx_t *hashcat_ctx)
   }
   else if (user_options->attack_mode == ATTACK_MODE_BF)
   {
-    const char *mask = mask_ctx->mask;
-
-    paw64_update (&state, mask, strlen (mask));
-
-    const int hex_charset = user_options->hex_charset;
-
-    paw64_update (&state, &hex_charset, sizeof (hex_charset));
-
-    const int markov_classic   = user_options->markov_classic;
-    const int markov           = user_options->markov;
-    const int markov_inverse   = user_options->markov_inverse;
-    const int markov_threshold = user_options->markov_threshold;
-
-    paw64_update (&state, &markov_classic,   sizeof (markov_classic));
-    paw64_update (&state, &markov,           sizeof (markov));
-    paw64_update (&state, &markov_inverse,   sizeof (markov_inverse));
-    paw64_update (&state, &markov_threshold, sizeof (markov_threshold));
-
-    if (user_options->markov_hcstat2)
-    {
-      const char *markov_hcstat2 = filename_from_filepath (user_options->markov_hcstat2);
-
-      paw64_update (&state, markov_hcstat2, strlen (markov_hcstat2));
-    }
-
-    if (user_options->custom_charset_1)
-    {
-      const char *custom_charset_1 = user_options->custom_charset_1;
-
-      paw64_update (&state, custom_charset_1, strlen (custom_charset_1));
-    }
-
-    if (user_options->custom_charset_2)
-    {
-      const char *custom_charset_2 = user_options->custom_charset_2;
-
-      paw64_update (&state, custom_charset_2, strlen (custom_charset_2));
-    }
-
-    if (user_options->custom_charset_3)
-    {
-      const char *custom_charset_3 = user_options->custom_charset_3;
-
-      paw64_update (&state, custom_charset_3, strlen (custom_charset_3));
-    }
-
-    if (user_options->custom_charset_4)
-    {
-      const char *custom_charset_4 = user_options->custom_charset_4;
-
-      paw64_update (&state, custom_charset_4, strlen (custom_charset_4));
-    }
-
-    if (user_options->custom_charset_5)
-    {
-      const char *custom_charset_5 = user_options->custom_charset_5;
-
-      paw64_update (&state, custom_charset_5, strlen (custom_charset_5));
-    }
-
-    if (user_options->custom_charset_6)
-    {
-      const char *custom_charset_6 = user_options->custom_charset_6;
-
-      paw64_update (&state, custom_charset_6, strlen (custom_charset_6));
-    }
-
-    if (user_options->custom_charset_7)
-    {
-      const char *custom_charset_7 = user_options->custom_charset_7;
-
-      paw64_update (&state, custom_charset_7, strlen (custom_charset_7));
-    }
-
-    if (user_options->custom_charset_8)
-    {
-      const char *custom_charset_8 = user_options->custom_charset_8;
-
-      paw64_update (&state, custom_charset_8, strlen (custom_charset_8));
-    }
+    brain_compute_attack_mask (&state, hashcat_ctx);
   }
   else if (user_options->attack_mode == ATTACK_MODE_ASSOCIATION)
   {
@@ -826,7 +855,24 @@ bool brain_recv (int sockfd, void *buf, size_t len, int flags, hc_device_param_t
   return true;
 }
 
-bool brain_send_all (int sockfd, void *buf, size_t len, int flags, hc_device_param_t *device_param, const status_ctx_t *status_ctx)
+// One transfer into the device's speed ring for its direction, which returns what it moved for
+// the device's total. A transfer that failed moved nothing, so it adds nothing. The position wraps
+// before it reaches LINK_SPEED_COUNT, the size of the ring.
+
+static u64 brain_link_speed_add (link_speed_t *link_speed, const ssize_t nbytes)
+{
+  const u64 moved = (nbytes > 0) ? (u64) nbytes : 0;
+
+  link_speed->bytes[link_speed->pos] = (ssize_t) moved;
+
+  link_speed->pos++;
+
+  if (link_speed->pos >= LINK_SPEED_COUNT) link_speed->pos = 0;
+
+  return moved;
+}
+
+static bool brain_send_all_chunks (int sockfd, void *buf, size_t len, int flags, hc_device_param_t *device_param, const status_ctx_t *status_ctx)
 {
   // A caller that wants no accounting passes no device, and every use below is already guarded on it.
   // Reaching through the null pointer for the address alone was still undefined.
@@ -835,8 +881,6 @@ bool brain_send_all (int sockfd, void *buf, size_t len, int flags, hc_device_par
 
   if (device_param)
   {
-    device_param->brain_link_send_active = true;
-
     hc_timer_set (&link_speed->timer[link_speed->pos]);
   }
 
@@ -844,11 +888,7 @@ bool brain_send_all (int sockfd, void *buf, size_t len, int flags, hc_device_par
 
   if (device_param)
   {
-    link_speed->bytes[link_speed->pos] = nsend;
-
-    if (link_speed->pos++ == LINK_SPEED_COUNT) link_speed->pos = 0;
-
-    device_param->brain_link_send_bytes += nsend;
+    device_param->brain_link_send_bytes += brain_link_speed_add (link_speed, nsend);
   }
 
   if (nsend <= 0) return false;
@@ -868,11 +908,7 @@ bool brain_send_all (int sockfd, void *buf, size_t len, int flags, hc_device_par
 
     if (device_param)
     {
-      link_speed->bytes[link_speed->pos] = nsend_new;
-
-      if (link_speed->pos++ == LINK_SPEED_COUNT) link_speed->pos = 0;
-
-      device_param->brain_link_send_bytes += nsend_new;
+      device_param->brain_link_send_bytes += brain_link_speed_add (link_speed, nsend_new);
     }
 
     if (nsend_new <= 0) return false;
@@ -882,22 +918,30 @@ bool brain_send_all (int sockfd, void *buf, size_t len, int flags, hc_device_par
     nsend += nsend_new;
   }
 
-  if (device_param)
-  {
-    device_param->brain_link_send_active = false;
-  }
-
   return true;
 }
 
-bool brain_recv_all (int sockfd, void *buf, size_t len, int flags, hc_device_param_t *device_param, const status_ctx_t *status_ctx)
+// A device counts as sending or receiving while a transfer runs and not after it, however the
+// transfer ends, so the status screen does not go on reporting a device as sending to a brain it
+// has lost.
+
+bool brain_send_all (int sockfd, void *buf, size_t len, int flags, hc_device_param_t *device_param, const status_ctx_t *status_ctx)
+{
+  if (device_param) device_param->brain_link_send_active = true;
+
+  const bool sent = brain_send_all_chunks (sockfd, buf, len, flags, device_param, status_ctx);
+
+  if (device_param) device_param->brain_link_send_active = false;
+
+  return sent;
+}
+
+static bool brain_recv_all_chunks (int sockfd, void *buf, size_t len, int flags, hc_device_param_t *device_param, const status_ctx_t *status_ctx)
 {
   link_speed_t *link_speed = (device_param) ? &device_param->brain_link_recv_speed : NULL;
 
   if (device_param)
   {
-    device_param->brain_link_recv_active = true;
-
     hc_timer_set (&link_speed->timer[link_speed->pos]);
   }
 
@@ -905,11 +949,7 @@ bool brain_recv_all (int sockfd, void *buf, size_t len, int flags, hc_device_par
 
   if (device_param)
   {
-    link_speed->bytes[link_speed->pos] = nrecv;
-
-    if (link_speed->pos++ == LINK_SPEED_COUNT) link_speed->pos = 0;
-
-    device_param->brain_link_recv_bytes += nrecv;
+    device_param->brain_link_recv_bytes += brain_link_speed_add (link_speed, nrecv);
   }
 
   if (nrecv <= 0) return false;
@@ -929,11 +969,7 @@ bool brain_recv_all (int sockfd, void *buf, size_t len, int flags, hc_device_par
 
     if (device_param)
     {
-      link_speed->bytes[link_speed->pos] = nrecv_new;
-
-      if (link_speed->pos++ == LINK_SPEED_COUNT) link_speed->pos = 0;
-
-      device_param->brain_link_recv_bytes += nrecv_new;
+      device_param->brain_link_recv_bytes += brain_link_speed_add (link_speed, nrecv_new);
     }
 
     if (nrecv_new <= 0) return false;
@@ -943,12 +979,18 @@ bool brain_recv_all (int sockfd, void *buf, size_t len, int flags, hc_device_par
     nrecv += nrecv_new;
   }
 
-  if (device_param)
-  {
-    device_param->brain_link_recv_active = false;
-  }
-
   return true;
+}
+
+bool brain_recv_all (int sockfd, void *buf, size_t len, int flags, hc_device_param_t *device_param, const status_ctx_t *status_ctx)
+{
+  if (device_param) device_param->brain_link_recv_active = true;
+
+  const bool received = brain_recv_all_chunks (sockfd, buf, len, flags, device_param, status_ctx);
+
+  if (device_param) device_param->brain_link_recv_active = false;
+
+  return received;
 }
 
 // A failed brain link is retried on every batch, so reporting every attempt buries the terminal in
@@ -1013,13 +1055,9 @@ bool brain_client_connect (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device
 
   link->client_fd = -1;
 
-  // Cleared because a transfer that fails leaves its flag set, and the status screen would go on
-  // reporting a device as sending to a brain it has lost. The byte totals and the speed rings are
-  // not: a device holds one link per pipeline slot, the second opens once a batch needs it, and
-  // clearing there would throw away what the run had already transferred over the first.
-
-  device_param->brain_link_recv_active = false;
-  device_param->brain_link_send_active = false;
+  // The byte totals and the speed rings are not cleared: a device holds one link per pipeline slot,
+  // the second opens once a batch needs it, and clearing there would throw away what the run had
+  // already transferred over the first.
 
   const int brain_link_client_fd = socket (AF_INET, SOCK_STREAM, 0);
 
@@ -1317,6 +1355,10 @@ bool brain_client_lookup (hc_device_param_t *device_param, const brain_link_t *l
   if (in_size <= 0) return false;
 
   if (in_size > (int) device_param->size_brain_link_in) return false;
+
+  // one verdict for each candidate sent, because the caller reads one for each
+
+  if (in_size != (int) device_param->pws_pre_cnt) return false;
 
   if (brain_recv (brain_link_client_fd, recvbuf,      (size_t) in_size,          0, device_param, status_ctx) == false) return false;
 
@@ -2453,6 +2495,52 @@ int brain_server_get_client_idx (brain_server_dbs_t *brain_server_dbs)
   return -1;
 }
 
+// Shuts down the receiving side of every client socket, so a client thread that waits in recv () or
+// select () returns at once rather than at its own timeout. The sending side stays open. A reply a
+// thread still sends must not fail, because where neither MSG_NOSIGNAL nor SO_NOSIGPIPE exists, the
+// failed send raises SIGPIPE and ends the server.
+
+static void brain_server_wake_clients (const brain_server_dbs_t *brain_server_dbs, const brain_server_client_options_t *brain_server_client_options)
+{
+  for (int client_idx = 1; client_idx < BRAIN_SERVER_CLIENTS_MAX; client_idx++)
+  {
+    if (brain_server_dbs->client_slots[client_idx] == 0) continue;
+
+    #if defined (_WIN)
+    shutdown (brain_server_client_options[client_idx].client_fd, SD_RECEIVE);
+    #else
+    shutdown (brain_server_client_options[client_idx].client_fd, SHUT_RD);
+    #endif
+  }
+}
+
+// Waits until every client thread has given its slot back, the last thing a client thread does with
+// the server's tables. Returns false if one is still running after BRAIN_SERVER_STOP_TIMEOUT. The
+// wait counts its steps instead of reading a clock, which can step back on old macOS builds.
+
+static bool brain_server_wait_clients (const brain_server_dbs_t *brain_server_dbs)
+{
+  for (int step = 0; step < (BRAIN_SERVER_STOP_TIMEOUT * 10); step++)
+  {
+    bool busy = false;
+
+    for (int client_idx = 1; client_idx < BRAIN_SERVER_CLIENTS_MAX; client_idx++)
+    {
+      if (brain_server_dbs->client_slots[client_idx] == 0) continue;
+
+      busy = true;
+
+      break;
+    }
+
+    if (busy == false) return true;
+
+    usleep (100000);
+  }
+
+  return false;
+}
+
 i64 brain_server_find_hash_long (const u32 *search, const brain_server_hash_long_t *buf, const i64 cnt)
 {
   for (i64 l = 0, r = cnt; r; r >>= 1)
@@ -2522,28 +2610,71 @@ HC_THREAD_FUNC brain_server_handle_dumps (void *p)
   return 0;
 }
 
-// A receive deadline on one client socket. Seconds of 0 removes it, which is what both platforms
-// read as "block until something arrives".
+// A receive deadline on one client socket, in milliseconds. 0 removes it, which is what both
+// platforms read as "block until something arrives".
 //
-// brain_recv_all () treats any recv () that does not return bytes as a failed read, so a socket that
-// times out takes the client's error path, and that path already frees the slot and closes the fd.
+// A recv () that times out returns no bytes, and the handshake reads below take that as a failed
+// read. The client's error path then frees the slot and closes the fd.
 
-static bool brain_server_set_recv_timeout (int client_fd, const int seconds)
+static bool brain_server_set_recv_timeout (const int client_fd, const u32 msec)
 {
   #if defined (_WIN)
 
-  DWORD timeout = (DWORD) seconds * 1000;
+  const DWORD timeout = (DWORD) msec;
 
   #else
 
   struct timeval timeout;
 
-  timeout.tv_sec  = seconds;
-  timeout.tv_usec = 0;
+  timeout.tv_sec  = msec / 1000;
+  timeout.tv_usec = (msec % 1000) * 1000;
 
   #endif
 
   if (setsockopt (client_fd, SOL_SOCKET, SO_RCVTIMEO, (const char *) &timeout, sizeof (timeout)) == -1) return false;
+
+  return true;
+}
+
+// A read during the handshake. SO_RCVTIMEO limits a single recv () and starts over with the next
+// one. A read takes one recv () for every piece the peer sends, so a peer that sends one byte at a
+// time would get a full timeout for every byte. Each recv () here waits only for what is left of
+// BRAIN_SERVER_HANDSHAKE_TIMEOUT since the handshake began, however the peer splits its bytes.
+
+static bool brain_server_recv_handshake (const int client_fd, void *buf, const size_t len, const hc_timer_t handshake_start)
+{
+  char *ptr = (char *) buf;
+
+  size_t pos = 0;
+
+  while (pos < len)
+  {
+    // hc_timer_get () falls back to the wall clock on old macOS builds, and that can step back. A
+    // negative elapsed time counts as none, so no wait is longer than the whole deadline.
+
+    const double elapsed = hc_timer_get (handshake_start);
+
+    const double left = (BRAIN_SERVER_HANDSHAKE_TIMEOUT * 1000.0) - MAX (elapsed, 0.0);
+
+    // A timeout of 0 would mean none at all. The deadline has no errno of its own, so it borrows
+    // EAGAIN, which is what recv () reports when SO_RCVTIMEO runs out. The log then gives the same
+    // reason however the deadline was missed.
+
+    if (left < 1)
+    {
+      errno = EAGAIN;
+
+      return false;
+    }
+
+    if (brain_server_set_recv_timeout (client_fd, (u32) left) == false) return false;
+
+    const ssize_t nrecv = recv (client_fd, &ptr[pos], len - pos, 0);
+
+    if (nrecv <= 0) return false;
+
+    pos += (size_t) nrecv;
+  }
 
   return true;
 }
@@ -2585,20 +2716,13 @@ HC_THREAD_FUNC brain_server_handle_client (void *p)
   // it ran, so a peer that never finishes authenticating used to keep the slot indefinitely, and 255
   // such peers filled the server without ever supplying a password.
 
-  if (brain_server_set_recv_timeout (client_fd, BRAIN_SERVER_HANDSHAKE_TIMEOUT) == false)
-  {
-    brain_logging (stderr, client_idx, "setsockopt: %s\n", strerror (errno));
+  hc_timer_t handshake_start;
 
-    brain_server_dbs->client_slots[client_idx] = 0;
-
-    close (client_fd);
-
-    return 0;
-  }
+  hc_timer_set (&handshake_start);
 
   u32 brain_link_version = 0;
 
-  if (brain_recv (client_fd, &brain_link_version, sizeof (brain_link_version), 0, NULL, NULL) == false)
+  if (brain_server_recv_handshake (client_fd, &brain_link_version, sizeof (brain_link_version), handshake_start) == false)
   {
     brain_logging (stderr, client_idx, "brain_recv: %s\n", strerror (errno));
 
@@ -2648,7 +2772,7 @@ HC_THREAD_FUNC brain_server_handle_client (void *p)
 
   u64 response = 0;
 
-  if (brain_recv (client_fd, &response, sizeof (response), 0, NULL, NULL) == false)
+  if (brain_server_recv_handshake (client_fd, &response, sizeof (response), handshake_start) == false)
   {
     brain_logging (stderr, client_idx, "brain_recv: %s\n", strerror (errno));
 
@@ -2805,9 +2929,9 @@ HC_THREAD_FUNC brain_server_handle_client (void *p)
     {
       brain_logging (stderr, 0, "too many sessions\n");
 
-      brain_server_dbs->client_slots[client_idx] = 0;
-
       hc_thread_mutex_unlock (brain_server_dbs->mux_dbs);
+
+      brain_server_dbs->client_slots[client_idx] = 0;
 
       close (client_fd);
 
@@ -2841,9 +2965,9 @@ HC_THREAD_FUNC brain_server_handle_client (void *p)
     {
       brain_logging (stderr, 0, "too many attacks\n");
 
-      brain_server_dbs->client_slots[client_idx] = 0;
-
       hc_thread_mutex_unlock (brain_server_dbs->mux_dbs);
+
+      brain_server_dbs->client_slots[client_idx] = 0;
 
       close (client_fd);
 
@@ -3875,6 +3999,11 @@ int brain_server_dump_folder (const char *listen_host, const int listen_port, co
 
   if (brain_server_read_hash_dumps (brain_server_dbs, dump_dir) == false)
   {
+    hcfree (brain_server_dbs->hash_buf);
+    hcfree (brain_server_dbs);
+
+    close (server_fd);
+
     if (brain_password == NULL) hcfree (auth_password);
 
     return -1;
@@ -4074,6 +4203,10 @@ int brain_server_dump_folder (const char *listen_host, const int listen_port, co
     {
       brain_logging (stderr, 0, "pthread_create: %s\n", strerror (errno));
 
+      // the client thread frees its slot when it ends, and this one never started
+
+      brain_server_dbs->client_slots[client_idx] = 0;
+
       close (client_fd);
 
       continue;
@@ -4084,42 +4217,48 @@ int brain_server_dump_folder (const char *listen_host, const int listen_port, co
 
   brain_logging (stdout, 0, "Brain server stopping\n");
 
+  brain_server_wake_clients (brain_server_dbs, brain_server_client_options);
+
   hc_thread_wait (1, &dump_thr);
 
-  if (brain_server_write_hash_dumps (brain_server_dbs, dump_dir) == false)
+  // A client thread may still be running here, and it uses the tables and the password, so a failed
+  // dump leaves them allocated.
+
+  if (brain_server_write_hash_dumps (brain_server_dbs, dump_dir) == false) return -1;
+
+  if (brain_server_write_attack_dumps (brain_server_dbs, dump_dir) == false) return -1;
+
+  // The client threads are detached. Each one uses the tables until it gives its slot back.
+
+  const bool clients_stopped = brain_server_wait_clients (brain_server_dbs);
+
+  if (clients_stopped == false) brain_logging (stderr, 0, "Client threads still running, the server tables stay allocated\n");
+
+  if (clients_stopped == true)
   {
+    for (i64 idx = 0; idx < brain_server_dbs->hash_cnt; idx++)
+    {
+      brain_server_db_hash_t *brain_server_db_hash = &brain_server_dbs->hash_buf[idx];
+
+      brain_server_db_hash_free (brain_server_db_hash);
+    }
+
+    for (i64 idx = 0; idx < brain_server_dbs->attack_cnt; idx++)
+    {
+      brain_server_db_attack_t *brain_server_db_attack = &brain_server_dbs->attack_buf[idx];
+
+      brain_server_db_attack_free (brain_server_db_attack);
+    }
+
+    hcfree (brain_server_dbs->hash_buf);
+    hcfree (brain_server_dbs->attack_buf);
+    hcfree (brain_server_dbs->client_slots);
+    hcfree (brain_server_dbs);
+    hcfree (brain_server_client_options);
+    hcfree (session_whitelist_buf);
+
     if (brain_password == NULL) hcfree (auth_password);
-
-    return -1;
   }
-
-  if (brain_server_write_attack_dumps (brain_server_dbs, dump_dir) == false)
-  {
-    if (brain_password == NULL) hcfree (auth_password);
-
-    return -1;
-  }
-
-  for (i64 idx = 0; idx < brain_server_dbs->hash_cnt; idx++)
-  {
-    brain_server_db_hash_t *brain_server_db_hash = &brain_server_dbs->hash_buf[idx];
-
-    brain_server_db_hash_free (brain_server_db_hash);
-  }
-
-  for (i64 idx = 0; idx < brain_server_dbs->attack_cnt; idx++)
-  {
-    brain_server_db_attack_t *brain_server_db_attack = &brain_server_dbs->attack_buf[idx];
-
-    brain_server_db_attack_free (brain_server_db_attack);
-  }
-
-  hcfree (brain_server_dbs->hash_buf);
-  hcfree (brain_server_dbs->attack_buf);
-  hcfree (brain_server_dbs);
-  hcfree (brain_server_client_options);
-
-  if (brain_password == NULL) hcfree (auth_password);
 
   close (server_fd);
 

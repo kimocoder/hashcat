@@ -241,6 +241,7 @@ typedef enum mem_source
   MEM_SOURCE_EXTENSION = 3,   // CL_DEVICE_GLOBAL_FREE_MEMORY_AMD
   MEM_SOURCE_HWMON     = 4,   // the hardware monitor's used-memory reading
   MEM_SOURCE_PROBE     = 5,   // measured by allocating until it fails
+  MEM_SOURCE_DRM       = 6,   // DRM_XE_DEVICE_QUERY_MEM_REGIONS, the xe kernel driver's own VRAM accounting
 
 } mem_source_t;
 
@@ -426,7 +427,9 @@ typedef enum attack_mode
   ATTACK_MODE_HYBRID2     = 7,
   ATTACK_MODE_GENERIC     = 8,
   ATTACK_MODE_ASSOCIATION = 9,
+  ATTACK_MODE_PRINCE      = 10,
   ATTACK_MODE_HYBRID      = 12,
+  ATTACK_MODE_TOKENMASK   = 13,
   ATTACK_MODE_NONE        = 100
 
 } attack_mode_t;
@@ -463,6 +466,7 @@ typedef enum kern_run
   KERN_RUN_AUX4   = 7004,
   KERN_RUN_AUX5   = 7005,
   KERN_RUN_AUX6   = 7006,
+  KERN_RUN_AUX7   = 7007,
 
 } kern_run_t;
 
@@ -516,6 +520,7 @@ typedef enum hc_dev_kern
   HC_DEV_KERN_AUX4,
   HC_DEV_KERN_AUX5,
   HC_DEV_KERN_AUX6,
+  HC_DEV_KERN_AUX7,
   HC_DEV_KERN_1R,
   HC_DEV_KERN_2R,
   HC_DEV_KERN_3R,
@@ -561,12 +566,13 @@ typedef enum hc_dev_kern
 #define KERN_BIT_AUX4           (1ULL << HC_DEV_KERN_AUX4)
 #define KERN_BIT_AUX5           (1ULL << HC_DEV_KERN_AUX5)
 #define KERN_BIT_AUX6           (1ULL << HC_DEV_KERN_AUX6)
+#define KERN_BIT_AUX7           (1ULL << HC_DEV_KERN_AUX7)
 
 // How many auxiliary slots exist, so the setup and the run walk them instead of naming each one.
-// Adding a slot is an entry in hc_dev_kern_t, one in kern_run_t, a KERN_BIT_ define, a line in the
-// aux_kern_run tables in backend.c and selftest.c, and this count.
+// Adding a slot is an entry in hc_dev_kern_t, one in kern_run_t, a KERN_BIT_ define, this count,
+// and the four lines in backend.c and selftest.c that the comment above aux_kern_run names.
 
-#define AUX_KERNEL_CNT 6
+#define AUX_KERNEL_CNT 7
 
 // The programs a device builds. The hashing kernels come out of the main one, the utility kernels
 // out of the shared one, and the mask processor and the amplifier each have their own. A program is
@@ -814,6 +820,9 @@ typedef enum opts_type
   // The module supports the separate test-only scrypt N override.
   OPTS_TYPE_SCRYPT_OVERRIDE          = (1ULL << 34),
 
+  // Use a lower hash list size threshold for decoders that do substantial work per record.
+  OPTS_TYPE_HASH_DECODE_EXPENSIVE    = (1ULL << 35),
+
                                                      // like a hook12 kernel but without extra buffers.
                                                      // but unlike a hook kernel this kernel is called for every _loop iteration offset
   OPTS_TYPE_BINARY_HASHFILE          = (1ULL << 45),
@@ -831,7 +840,7 @@ typedef enum opts_type
   OPTS_TYPE_SUGGEST_KG               = (1ULL << 51), // suggest keep guessing for modules the user maybe wants to use --keep-guessing
   OPTS_TYPE_COMBI_PURE_SWAP          = (1ULL << 33), // the _a1-pure.cl kernel assembles the candidate honoring combs_mode (handles BASE_RIGHT), so -a 1 may pick the larger wordlist as the base word source
 
-  // Bits 35 to 43 are free. They held flags that said which kernels a session
+  // Bits 36 to 43 are free. They held flags that said which kernels a session
   // runs, and those are a mask over hc_dev_kern_t now, read through hashconfig_t.kern_bits. A module
   // names the ones it provides in module_kern_bits (), and hashcat turns on _init, _loop and _comp
   // itself for a slow hash, which is what the removed INIT, LOOP and COMP flags did.
@@ -1667,9 +1676,8 @@ typedef struct pw_pre
 // Where a batch goes on from another position than the one it reached. A refill usually picks up
 // where the batch left off, but the brain skips the part of a chunk another client has already
 // covered, and with several devices the positions in between may have gone to another device. A
-// crack is named by the position its candidate came from, so the batch keeps each such place.
-
-#define PW_RUNS_MAX 32
+// rejected word keeps its position but adds no candidate, so the candidate after it starts a run as
+// well. A crack is named by the position its candidate came from, so the batch keeps each such place.
 
 typedef struct pw_run
 {
@@ -1677,6 +1685,18 @@ typedef struct pw_run
   u128 words_off; // and its position in the keyspace
 
 } pw_run_t;
+
+// A batch can need a run for every candidate that follows a rejected word, so the table grows with the
+// batch instead of having a fixed size. It is allocated with the first run, so an attack without
+// rejects or gaps never holds one.
+
+typedef struct pw_runs
+{
+  pw_run_t *buf;
+  u32       cnt;
+  u32       max;
+
+} pw_runs_t;
 
 typedef struct pw_batch
 {
@@ -1724,8 +1744,7 @@ typedef struct pw_batch
   u128 words_fin;
   u64  words_extra;
 
-  pw_run_t runs_buf[PW_RUNS_MAX];
-  u32      runs_cnt;
+  pw_runs_t runs;
 
   // A rejected word of a feed that amplifies cost a whole cell rather than one candidate, and this
   // holds what those cells came to, in candidates. The cell itself does not survive the rejection,
@@ -1752,9 +1771,10 @@ typedef struct curve_point
   u32       remaining;
 
   // When the point was taken, which is what turns a window of seconds into a span of candidates.
-  // The curve itself is in candidates and knows nothing about the clock.
+  // It is the running time of the attack in milliseconds, see status_get_msec_real (), which leaves
+  // out the time spent paused. The curve itself is in candidates and knows nothing about the clock.
 
-  time_t    when;
+  double    msec_real;
 
   // Whether this point lies on the curve this attack is walking. A run restarted on a list an
   // earlier run already cracked re-walks those candidates with the answers sitting in the potfile,
@@ -2239,7 +2259,7 @@ typedef struct hc_device_param
   float   exec_us_last[HC_DEV_KERN_CNT];
   u32     exec_loops_last[HC_DEV_KERN_CNT];
 
-  // the kernels test every salt of the list in one launch, see module_salt_sweep ()
+  // the kernels test many salts of the list in one launch, see module_salt_sweep ()
 
   bool    salt_sweep;
 
@@ -2252,6 +2272,14 @@ typedef struct hc_device_param
   // count the attack runs with
 
   u32     sweep_live_cnt;
+
+  // how many live salts one sweep launch tests: the group autotune tuned the launch for, the group the
+  // launches so far have room for, and the work of the launch that count was sized on, see
+  // salt_sweep_group ()
+
+  u32     sweep_group_tuned;
+  u32     sweep_group_cnt;
+  u64     sweep_group_work;
 
   // a launch predicted from its salt, see launch_salt_t, and the launch size the records of each kind of
   // chunk were taken at, in work items and in amplifier items per work item
@@ -3282,6 +3310,7 @@ typedef struct user_options
   const char  *rule_buf_l;
   const char  *rule_buf_r;
   const char  *session;
+  char        *session_alloc;
   char        *encrypt_with_pubkey;
   u32          attack_mode;
 
@@ -3643,9 +3672,10 @@ typedef struct mask_ctx
 
   // How many candidates this round's mask holds, which is what the mask feed reports as its
   // keyspace. bfs_cnt is the part of the mask the device generates and is not the same number: it
-  // is a suffix of the mask, and under the feed there is no device side at all.
+  // is a suffix of the mask, and under the feed there is no device side at all. It is 128 bits wide
+  // because the mask feed is -a 3 given rules, and -a 3 takes a mask past 2^64.
 
-  u64    feed_keyspace;
+  u128   feed_keyspace;
 
   // How many consecutive right words share the low bytes of w0, which is what a mode's run kernels
   // hoist work on: the product of the charset sizes of the right positions above those bytes, and
@@ -3904,6 +3934,8 @@ typedef u128 (*GENERIC_GLOBAL_KEYSPACE_U128) (generic_global_ctx_t *, generic_th
 typedef bool (*GENERIC_THREAD_SEEK_U128)     (generic_global_ctx_t *, generic_thread_ctx_t *, const u128);
 typedef int  (*GENERIC_GLOBAL_EXPLAIN_U128)  (generic_global_ctx_t *, const pcfg_cell_t *, const u32 *, const u8 *, const int, const u32, const u128, char *, const int);
 
+typedef u128 (*GENERIC_GLOBAL_DEV_CANDS)     (generic_global_ctx_t *, const u128);
+
 // What a live feed instance is for. A run can hold one of each, and that is what lets -a 1 be
 // expressed without a second reader: its amplifier is a wordlist too, so the number of amplifier
 // words is a feed's keyspace like any other.
@@ -3974,6 +4006,11 @@ typedef struct generic_ctx
   GENERIC_GLOBAL_DEV_INIT  global_dev_init;
   GENERIC_THREAD_NEXT_DEV  thread_next_dev;
   GENERIC_GLOBAL_EXPLAIN   global_explain;
+
+  // Optional even for a device engine feed, and NULL where the feed does not export it. See
+  // global_dev_cands () in feed.h.
+
+  GENERIC_GLOBAL_DEV_CANDS global_dev_cands;
 
   // The 128-bit forms of global_keyspace (), thread_seek () and global_explain (). A feed that exports
   // the first two has u128_enable set, is driven through these instead, and has no u64 forms loaded.
@@ -4922,6 +4959,11 @@ typedef struct hook_thread_param
 
   bool salt_per_pw;
   u64  pws_pos;
+
+  // The candidates the thread passed over because the run was stopping, which keep whatever their
+  // hook entries held before.
+
+  u64  skipped;
 
 } hook_thread_param_t;
 

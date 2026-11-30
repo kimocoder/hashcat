@@ -46,7 +46,8 @@ static const u64   KERN_BITS      = KERN_BIT_AUX1
                                   | KERN_BIT_AUX3
                                   | KERN_BIT_AUX4
                                   | KERN_BIT_AUX5
-                                  | KERN_BIT_AUX6;
+                                  | KERN_BIT_AUX6
+                                  | KERN_BIT_AUX7;
 static const u32   SALT_TYPE      = SALT_TYPE_EMBEDDED;
 static const char *ST_PASS        = "hashcat!";
 static const char *ST_HASH        = "WPA*01*4d4fe7aac3a2cecab195321ceb99a7d0*fc690c158264*f4747f87f9f4*686173686361742d6573736964***";
@@ -621,7 +622,14 @@ static u32 module_deep_comp_kernel (MAYBE_UNUSED const hashes_t *hashes, MAYBE_U
   }
   else if (wpa->type == 4)
   {
-    return KERN_RUN_AUX6;
+    if (wpa->keyver == 2)
+    {
+      return KERN_RUN_AUX7;
+    }
+    else if (wpa->keyver == 3)
+    {
+      return KERN_RUN_AUX6;
+    }
   }
 
   return 0;
@@ -686,9 +694,18 @@ static bool module_potfile_custom_check (MAYBE_UNUSED const hashconfig_t *hashco
   }
   else if (wpa_db->type == 4)
   {
-    if (wpa_db->keyver != 3) return false;
-
-    m22000_aux = m22000_aux6;
+    if (wpa_db->keyver == 2)
+    {
+      m22000_aux = m22000_aux7;
+    }
+    else if (wpa_db->keyver == 3)
+    {
+      m22000_aux = m22000_aux6;
+    }
+    else
+    {
+      return false;
+    }
   }
   else
   {
