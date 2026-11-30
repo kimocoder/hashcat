@@ -13,3 +13,7 @@ updates:
     directory: "/Rust/hashcat-sys"
     schedule:
       interval: "weekly"
+    ignore:
+      # bindgen 0.73.2 accepts syn >=2,<4 and fails to compile against syn 3.x
+      - dependency-name: "bindgen"
+        versions: ["0.73.2"]
