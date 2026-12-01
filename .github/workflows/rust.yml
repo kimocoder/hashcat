@@ -27,10 +27,14 @@ on:
       - 'Rust/**'
       - '.github/workflows/rust.yml'
 
+permissions:
+  contents: read
+
 jobs:
   # Basic actions that must pass before we kick off more expensive tests.
   basics:
     name: basic checks
+    permissions: {}
     runs-on: ubuntu-latest
     needs:
       - fmt
