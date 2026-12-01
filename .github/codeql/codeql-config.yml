@@ -1,0 +1,21 @@
+name: "Hashcat CodeQL config"
+
+# Exclude vendored third-party libraries under deps/.
+paths-ignore:
+  - deps
+
+# Exclude rules that are inherent false positives for a password-recovery tool
+# and its hash-generation test suite.
+query-filters:
+  - exclude:
+      id: py/weak-cryptographic-algorithm
+  - exclude:
+      id: py/weak-sensitive-data-hashing
+  - exclude:
+      id: py/clear-text-storage-sensitive-data
+  - exclude:
+      id: py/clear-text-logging-sensitive-data
+  - exclude:
+      id: cpp/weak-cryptographic-algorithm
+  - exclude:
+      id: rust/hard-coded-cryptographic-value
