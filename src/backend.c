@@ -6157,7 +6157,7 @@ static void combs_buf_reject (hashcat_ctx_t *hashcat_ctx, const u32 salt_pos, co
 
   status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
 
-  status_ctx->words_progress_rejected[salt_pos] += pws_cnt * rejects;
+  status_ctx->words_progress_rejected[salt_pos] += (u128) pws_cnt * (u128) rejects;
 }
 
 // One chunk of the amplifier, out of the amplifier feed instance. -a 1's amplifier is a wordlist like
@@ -16467,7 +16467,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
        * - This guarantees each chunk is large enough for its assigned work-items.
        */
 
-      const u64 kernel_power_max = ((hashconfig->opts_type & OPTS_TYPE_MP_MULTI_DISABLE) ? 1 : device_param->device_processors) * device_param->kernel_accel_max;
+      const u64 kernel_power_max = (u64) ((hashconfig->opts_type & OPTS_TYPE_MP_MULTI_DISABLE) ? 1 : device_param->device_processors) * (u64) device_param->kernel_accel_max;
 
       const u64 extra_buffer_size_threads = extra_buffer_size / kernel_power_max;
 
@@ -18746,7 +18746,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     {
       while (kernel_accel_max > kernel_accel_min)
       {
-        const u64 kernel_power_max = device_param->device_processors * kernel_accel_max;
+        const u64 kernel_power_max = (u64) device_param->device_processors * (u64) kernel_accel_max;
 
         if (kernel_power_max > hashes->salts_cnt)
         {
