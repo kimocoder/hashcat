@@ -1518,10 +1518,23 @@ bool get_unit_temperature_str (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, void *pl
 
   for (int i = 0; i < hot_cnt; i++)
   {
-    off += snprintf (buf + off, len - off, "%s#%02d:%dc", (i == 0) ? "" : " ", member_label (ctx, unit_idx, hot_member[i]), hot_temp[i]);
+    const int room = (int) len - off;
+
+    if (room <= 1) break;
+
+    const int n = snprintf (buf + off, (size_t) room, "%s#%02d:%dc", (i == 0) ? "" : " ", member_label (ctx, unit_idx, hot_member[i]), hot_temp[i]);
+
+    if ((n < 0) || (n >= room))
+    {
+      off = (int) len - 1;
+
+      break;
+    }
+
+    off += n;
   }
 
-  if (unwatched > 0) snprintf (buf + off, len - off, " +%d N/A", unwatched);
+  if ((unwatched > 0) && ((size_t) off < len)) snprintf (buf + off, len - (size_t) off, " +%d N/A", unwatched);
 
   return true;
 }

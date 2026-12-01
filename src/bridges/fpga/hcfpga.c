@@ -727,7 +727,20 @@ void fpga_reject_report_all (hashcat_ctx_t *hashcat_ctx, const fpga_reject_t *re
         continue;
       }
 
-      off += (size_t) snprintf (more_paths + off, sizeof (more_paths) - off, "%s%s", (off == 0) ? "" : ", ", rejects[j].path);
+      const size_t room = sizeof (more_paths) - off;
+
+      const int n = snprintf (more_paths + off, room, "%s%s", (off == 0) ? "" : ", ", rejects[j].path);
+
+      if ((n < 0) || ((size_t) n >= room))
+      {
+        off = sizeof (more_paths) - 1;
+
+        cut = true;
+      }
+      else
+      {
+        off += (size_t) n;
+      }
     }
 
     fpga_reject_report_brief (hashcat_ctx, &rejects[i], want_algo, more, more_paths);

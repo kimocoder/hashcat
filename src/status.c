@@ -3950,14 +3950,43 @@ char *status_get_hwmon_dev (const hashcat_ctx_t *hashcat_ctx, const int backend_
 
     int len = snprintf (output_buf, HCBUFSIZ_TINY, "Temp:");
 
+    if (len < 0) len = 0;
+
+    if (len >= HCBUFSIZ_TINY) len = HCBUFSIZ_TINY - 1;
+
     for (int k = 0; k < shown; k++)
     {
-      len += snprintf (output_buf + len, HCBUFSIZ_TINY - len, " #%02u:%dc", hottest_idx[k] + 1, hottest_val[k]);
+      const int room = HCBUFSIZ_TINY - len;
+
+      const int n = snprintf (output_buf + len, room, " #%02u:%dc", hottest_idx[k] + 1, hottest_val[k]);
+
+      if ((n < 0) || (n >= room))
+      {
+        len = HCBUFSIZ_TINY - 1;
+
+        break;
+      }
+
+      len += n;
     }
 
-    if (with_sensor > shown) len += snprintf (output_buf + len, HCBUFSIZ_TINY - len, " +%d", with_sensor - shown);
+    if (with_sensor > shown)
+    {
+      const int room = HCBUFSIZ_TINY - len;
 
-    if (without_sensor > 0) len += snprintf (output_buf + len, HCBUFSIZ_TINY - len, " %dxN/A", without_sensor);
+      const int n = snprintf (output_buf + len, room, " +%d", with_sensor - shown);
+
+      if ((n < 0) || (n >= room))
+      {
+        len = HCBUFSIZ_TINY - 1;
+      }
+      else
+      {
+        len += n;
+      }
+    }
+
+    if (without_sensor > 0) snprintf (output_buf + len, HCBUFSIZ_TINY - len, " %dxN/A", without_sensor);
 
     if (with_sensor == 0) snprintf (output_buf, HCBUFSIZ_TINY, "Temp: N/A (%d devices, no sensors)", without_sensor);
 

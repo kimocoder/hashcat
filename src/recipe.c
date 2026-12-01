@@ -6216,6 +6216,45 @@ static bool recipe_tpl_ok (const recipe_prog_t *prog, const u32 k, const bool *d
   return true;
 }
 
+// Append formatted text into a fixed-size JIT option buffer, clamping to size - 1 on truncation.
+
+static __attribute__ ((format (__MINGW_PRINTF_FORMAT, 4, 5))) int recipe_jit_append (char *buf, const size_t size, const int len, const char *fmt, ...)
+{
+  if (size == 0) return 0;
+
+  if (len < 0) return 0;
+
+  if ((size_t) len >= size)
+  {
+    const int max_len = (int) (size - 1);
+
+    return max_len;
+  }
+
+  const size_t room = size - (size_t) len;
+
+  va_list ap;
+
+  va_start (ap, fmt);
+
+  const int n = vsnprintf (buf + len, room, fmt, ap);
+
+  va_end (ap);
+
+  if (n < 0) return len;
+
+  if ((size_t) n >= room)
+  {
+    const int max_len = (int) (size - 1);
+
+    return max_len;
+  }
+
+  const int next = len + n;
+
+  return next;
+}
+
 // Write the transforms of a copy (PRE is X) or of an XFRM step (PRE is S) as
 // RECIPE_<PRE><k>_O<j>, together with their arguments. See RECIPE_XOP in the kernel include.
 // Return the new length of buf.
@@ -6226,7 +6265,7 @@ static int recipe_jit_xops (char *buf, const size_t size, int len, const char *p
   {
     if (i >= ops_cnt)
     {
-      len += snprintf (buf + len, size - len, " -D RECIPE_%s%u_O%u=NONE", pre, k, i);
+      len = recipe_jit_append (buf, size, len, " -D RECIPE_%s%u_O%u=NONE", pre, k, i);
 
       continue;
     }
@@ -6238,18 +6277,18 @@ static int recipe_jit_xops (char *buf, const size_t size, int len, const char *p
     const u32 a_lo = (u32) (a >>  0);
     const u32 a_hi = (u32) (a >> 32);
 
-    len += snprintf (buf + len, size - len, " -D RECIPE_%s%u_O%u=%s", pre, k, i, RECIPE_XOP_NAMES[op->op]);
+    len = recipe_jit_append (buf, size, len, " -D RECIPE_%s%u_O%u=%s", pre, k, i, RECIPE_XOP_NAMES[op->op]);
 
     if (op->op == RECIPE_XOP_WPERM)
     {
-      len += snprintf (buf + len, size - len, " -D RECIPE_%s%u_A%u=0x%08x -D RECIPE_%s%u_H%u=0x%08x", pre, k, i, a_lo, pre, k, i, a_hi);
+      len = recipe_jit_append (buf, size, len, " -D RECIPE_%s%u_A%u=0x%08x -D RECIPE_%s%u_H%u=0x%08x", pre, k, i, a_lo, pre, k, i, a_hi);
     }
     else
     {
-      len += snprintf (buf + len, size - len, " -D RECIPE_%s%u_A%u=%d -D RECIPE_%s%u_H%u=0", pre, k, i, (int) op->a, pre, k, i);
+      len = recipe_jit_append (buf, size, len, " -D RECIPE_%s%u_A%u=%d -D RECIPE_%s%u_H%u=0", pre, k, i, (int) op->a, pre, k, i);
     }
 
-    len += snprintf (buf + len, size - len, " -D RECIPE_%s%u_B%u=%d -D RECIPE_%s%u_L%u=%u", pre, k, i, (int) op->b, pre, k, i, (op->has_len == true) ? 1 : 0);
+    len = recipe_jit_append (buf, size, len, " -D RECIPE_%s%u_B%u=%d -D RECIPE_%s%u_L%u=%u", pre, k, i, (int) op->b, pre, k, i, (op->has_len == true) ? 1 : 0);
   }
 
   return len;
@@ -6569,6 +6608,15 @@ static int recipe_gate (const recipe_prog_t *prog, const bool *dep, const bool r
 
   const int len = snprintf (buf, size, " -D RECIPE_GATE -D RECIPE_GATE_STEP=%u -D RECIPE_GATE_W=%u -D RECIPE_GATE_D=%u -D RECIPE_GATE_M=0x%08xu", best_k, best_w, best_d, best_m);
 
+  if (len < 0) return 0;
+
+  if ((size_t) len >= size)
+  {
+    const int max_len = (size > 0) ? (int) (size - 1) : 0;
+
+    return max_len;
+  }
+
   return len;
 }
 
@@ -6604,9 +6652,9 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     else if (prog.carry_has_loop[c] == 1)                root_algo = prog.steps[prog.carry_loop[c].idx].algo;
   }
 
-  int len = snprintf (buf, sizeof (buf), "-D RECIPE_STEPS=%u -D RECIPE_ROOT_FN=%s", prog.steps_cnt, recipe_algo_name (root_algo));
+  int len = recipe_jit_append (buf, sizeof (buf), 0, "-D RECIPE_STEPS=%u -D RECIPE_ROOT_FN=%s", prog.steps_cnt, recipe_algo_name (root_algo));
 
-  if (root_native == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_ROOT_NATIVE");
+  if (root_native == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_ROOT_NATIVE");
 
   // A comparison result reads the compared bytes from the root step's raw output, and so does a
   // result shorter than 16 bytes. Each of the 4 compared words has an index and a mask. A word
@@ -6618,7 +6666,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     const u32 start = (prog.cmp == 1) ? prog.cmp_start : (prog.root_off * 4);
     const u32 cnt   = (prog.cmp == 1) ? prog.cmp_len   : prog.root_len;
 
-    len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_ROOT_MASK");
+    len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_ROOT_MASK");
 
     for (u32 i = 0; i < 4; i++)
     {
@@ -6626,13 +6674,13 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
       const u32 mask = (have == 4) ? 0xffffffff : ((1u << (have * 8)) - 1);
       const u32 idx  = (have == 0) ? 0 : ((start / 4) + i);
 
-      len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_ROOT_I%u=%u -D RECIPE_ROOT_M%u=0x%08xu", i, idx, i, mask);
+      len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_ROOT_I%u=%u -D RECIPE_ROOT_M%u=0x%08xu", i, idx, i, mask);
     }
   }
 
   // A result cut from a later word of its step, as in cut (sha1 (pass), 8), compares from that word.
 
-  if (prog.root_off > 0) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_ROOT_OFF=%u", prog.root_off);
+  if (prog.root_off > 0) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_ROOT_OFF=%u", prog.root_off);
 
   // UTF-16LE conversion can give candidates different lengths. See recipe_eval () in the kernel
   // include for how the kernels handle this.
@@ -6697,11 +6745,11 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
 
   if (b64_pass == true) wide_pass = true;
 
-  if ((wide_pass == true) || (wide_salt == true) || (wide_field == true)) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_WIDE");
+  if ((wide_pass == true) || (wide_salt == true) || (wide_field == true)) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_WIDE");
 
-  if (wide_pass  == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_WIDE_PASS");
-  if (wide_salt  == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_WIDE_SALT");
-  if (wide_field == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_WIDE_FIELDS");
+  if (wide_pass  == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_WIDE_PASS");
+  if (wide_salt  == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_WIDE_SALT");
+  if (wide_field == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_WIDE_FIELDS");
 
   // A wide recipe with a Whirlpool step evaluates each lane of a vector mask kernel on its own.
   // Compiling its vector code alongside the per lane path took Intel's CPU compiler over 20
@@ -6715,7 +6763,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (prog.steps[k].algo == RECIPE_ALGO_WRL) wide_wrl = true;
   }
 
-  if (((wide_wrl == true) && ((wide_pass == true) || (wide_salt == true) || (wide_field == true))) || (b64_pass == true)) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_WIDE_LANES");
+  if (((wide_wrl == true) && ((wide_pass == true) || (wide_salt == true) || (wide_field == true))) || (b64_pass == true)) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_WIDE_LANES");
 
   // GPUs read hex output from a table when a later step or round needs it. See RECIPE_HEX_TABLE in
   // the kernel include.
@@ -6750,7 +6798,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     }
   }
 
-  if (hex == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_HEX");
+  if (hex == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_HEX");
 
   // Big endian families can use a converted copy of pass or salt. See RECIPE_BE_PASS in the kernel
   // include.
@@ -6775,16 +6823,16 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     }
   }
 
-  if (be_pass == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_BE_PASS");
-  if (be_salt == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_BE_SALT");
+  if (be_pass == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_BE_PASS");
+  if (be_salt == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_BE_SALT");
 
   // fromhex (salt) and frombase64 (salt), see RECIPE_SALT_DEC in the kernel include.
 
-  if (prog.salt_dec != RECIPE_DEC_NONE) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_SALT_DEC=%u", prog.salt_dec);
+  if (prog.salt_dec != RECIPE_DEC_NONE) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_SALT_DEC=%u", prog.salt_dec);
 
   // The fields the recipe reads, as a bit mask, and the size of each one's slot in salt_buf_pc.
 
-  if (prog.fields != 0) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_LINE_FIELDS=%u -D RECIPE_FIELD_WORDS=%u", prog.fields, RECIPE_FIELD_WORDS);
+  if (prog.fields != 0) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_LINE_FIELDS=%u -D RECIPE_FIELD_WORDS=%u", prog.fields, RECIPE_FIELD_WORDS);
 
   // Whether the password is only hashed as parts, so the combinator kernel can hand it over as the
   // base word and the right word. See RECIPE_TAIL in the kernel include. An HMAC key, a seed, the
@@ -6810,7 +6858,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (prog.xforms[x].src == RECIPE_PART_PASS) pass_plain = false;
   }
 
-  if (pass_plain == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_PASS_PLAIN");
+  if (pass_plain == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_PASS_PLAIN");
 
   // Step phases are defined by RECIPE_EV_* in the kernel include. P1 runs once per salt. P2 and P3
   // start from contexts prepared once per salt with parts independent of the candidate. P0 runs per
@@ -6833,7 +6881,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
   {
     const recipe_step_t *step = &prog.steps[k];
 
-    len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_S%u_FN=%s -D RECIPE_S%u_CFMT=%u -D RECIPE_S%u_FMT=%u -D RECIPE_S%u_ITER=%u -D RECIPE_S%u_CUT0=%u -D RECIPE_S%u_CUTN=%u", k, recipe_algo_name (step->algo), k, step->chain_fmt, k, step->fmt, k, step->iter, k, step->cut_start, k, step->cut_len);
+    len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_S%u_FN=%s -D RECIPE_S%u_CFMT=%u -D RECIPE_S%u_FMT=%u -D RECIPE_S%u_ITER=%u -D RECIPE_S%u_CUT0=%u -D RECIPE_S%u_CUTN=%u", k, recipe_algo_name (step->algo), k, step->chain_fmt, k, step->fmt, k, step->iter, k, step->cut_start, k, step->cut_len);
 
     const bool is_hmac = (step->kind == RECIPE_KIND_HMAC);
     const bool is_aes  = (step->kind == RECIPE_KIND_AES);
@@ -6913,7 +6961,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (is_des  == true) kind = "DES";
     if (is_seed == true) kind = "SEED";
 
-    len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_S%u_KIND=%s -D RECIPE_S%u_KEY=%s -D RECIPE_S%u_PH=P%u", k, kind, k, key, k, phase);
+    len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_S%u_KIND=%s -D RECIPE_S%u_KEY=%s -D RECIPE_S%u_PH=P%u", k, kind, k, key, k, phase);
 
     // An HMAC in a family whose context is a chaining value hashes its key pads and its outer block
     // with the family's transform, see RECIPE_S<k>_HT in the kernel include. Only an HMAC step reads
@@ -6922,7 +6970,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
 
     const bool ht = (is_hmac == true) && (recipe_hk_words (step->algo) > 0);
 
-    if (is_hmac == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_S%u_KW=%u -D RECIPE_S%u_KEYB=%s -D RECIPE_S%u_HT=%u", k, key_wide, k, key_base, k, (ht == true) ? 1 : 0);
+    if (is_hmac == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_S%u_KW=%u -D RECIPE_S%u_KEYB=%s -D RECIPE_S%u_HT=%u", k, key_wide, k, key_base, k, (ht == true) ? 1 : 0);
 
     // An AES step specifies its operation, IV, raw output length, and the fixed lengths of
     // its key, data and each part within that data. Data with a part of the salt's length gives
@@ -6956,13 +7004,13 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
         for (u32 i = 0; i < step->parts_cnt; i++) room -= step->part_lens[i];
       }
 
-      len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_S%u_AOP=%u -D RECIPE_S%u_IV=%s -D RECIPE_S%u_RLEN=%u -D RECIPE_S%u_KLEN=%u -D RECIPE_S%u_DLEN=%u -D RECIPE_S%u_AVAR=%u", k, step->aop, k, iv, k, raw_len, k, step->key_len, k, step->data_len, k, room);
+      len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_S%u_AOP=%u -D RECIPE_S%u_IV=%s -D RECIPE_S%u_RLEN=%u -D RECIPE_S%u_KLEN=%u -D RECIPE_S%u_DLEN=%u -D RECIPE_S%u_AVAR=%u", k, step->aop, k, iv, k, raw_len, k, step->key_len, k, step->data_len, k, room);
 
       for (u32 i = 0; i < RECIPE_MAX_PARTS; i++)
       {
         const u32 pl = (i < step->parts_cnt) ? step->part_lens[i] : 0;
 
-        len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_S%u_PL%u=%u", k, i, pl);
+        len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_S%u_PL%u=%u", k, i, pl);
       }
     }
 
@@ -6973,7 +7021,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     {
       const u32 most = (step->data_len + 3) & ~3u;
 
-      len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_S%u_BOP=%u -D RECIPE_S%u_BMAX=%u -D RECIPE_S%u_BFIX=%u", k, step->aop, k, most, k, (recipe_bop_cuts (step) == true) ? 1 : 0);
+      len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_S%u_BOP=%u -D RECIPE_S%u_BMAX=%u -D RECIPE_S%u_BFIX=%u", k, step->aop, k, most, k, (recipe_bop_cuts (step) == true) ? 1 : 0);
     }
 
     // An XFRM step specifies its transforms in the form used for a copy, and the maximum number of
@@ -6983,14 +7031,14 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     {
       const u32 most = (MIN (step->data_len, RECIPE_MAX_BOP) + 3) & ~3u;
 
-      len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_S%u_BMAX=%u", k, most);
+      len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_S%u_BMAX=%u", k, most);
 
       len = recipe_jit_xops (buf, sizeof (buf), len, "S", k, step->xops, step->xops_cnt);
     }
 
     // A DES step specifies its operation. See RECIPE_STEP_DES in the kernel include.
 
-    if (is_des == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_S%u_DOP=%u", k, step->aop);
+    if (is_des == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_S%u_DOP=%u", k, step->aop);
 
     // A step whose first P slot is the password can start from the base word, which the combinator
     // kernel then feeds once per work item. See RECIPE_S<k>_BW in the kernel include.
@@ -6999,7 +7047,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
 
     const bool bw = (bw_phase == true) && (q_cnt < step->parts_cnt) && (step->parts[q_cnt].kind == RECIPE_PART_PASS);
 
-    len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_S%u_BW=%u", k, (bw == true) ? 1 : 0);
+    len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_S%u_BW=%u", k, (bw == true) ? 1 : 0);
 
     // The kernel of a loop recipe that runs the step, whether it hashes from a block template, and
     // whether it starts from key pads carried in the tmps, see recipe_hk_layout (). See RECIPE_LOOP
@@ -7012,13 +7060,13 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
       if (step->sec == RECIPE_SEC_INIT) sec = "INIT";
       if (step->sec == RECIPE_SEC_LOOP) sec = "LOOP";
 
-      len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_S%u_SEC=%s", k, sec);
+      len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_S%u_SEC=%s", k, sec);
 
       const bool tpl = recipe_tpl_ok (&prog, k, dep);
 
-      len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_S%u_TPL=%u -D RECIPE_S%u_OLEN=%u -D RECIPE_S%u_HK=%u", k, (tpl == true) ? 1 : 0, k, step->cut_len, k, hk[k]);
+      len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_S%u_TPL=%u -D RECIPE_S%u_OLEN=%u -D RECIPE_S%u_HK=%u", k, (tpl == true) ? 1 : 0, k, step->cut_len, k, hk[k]);
 
-      if (hk[k] == 1) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_S%u_HKO=%u", k, hko[k]);
+      if (hk[k] == 1) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_S%u_HKO=%u", k, hko[k]);
     }
 
     for (u32 i = 0; i < RECIPE_MAX_PARTS; i++)
@@ -7036,7 +7084,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
         recipe_part_token (&prog, &step->parts[src], parts_in_prep, dep, token, sizeof (token));
       }
 
-      len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_S%u_P%u=%s", k, i, token);
+      len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_S%u_P%u=%s", k, i, token);
     }
 
     for (u32 i = 0; i < RECIPE_MAX_PARTS; i++)
@@ -7052,7 +7100,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
         recipe_part_token (&prog, &step->parts[i], true, dep, token, sizeof (token));
       }
 
-      len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_S%u_Q%u=%s", k, i, token);
+      len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_S%u_Q%u=%s", k, i, token);
     }
   }
 
@@ -7069,7 +7117,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (prog.steps[k].kind == RECIPE_KIND_AES) aes = true;
   }
 
-  if (aes == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_AES");
+  if (aes == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_AES");
 
   // A Whirlpool step needs inc_hash_whirlpool.cl and its tables. See RECIPE_WRL
   // in the kernel include.
@@ -7081,7 +7129,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (prog.steps[k].algo == RECIPE_ALGO_WRL) wrl = true;
   }
 
-  if (wrl == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_WRL");
+  if (wrl == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_WRL");
 
   // A SHA-3 or Keccak step needs inc_hash_sha3.cl.
 
@@ -7092,7 +7140,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (recipe_algo_is_sha3 (prog.steps[k].algo) == true) sha3 = true;
   }
 
-  if (sha3 == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_SHA3");
+  if (sha3 == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_SHA3");
 
   // A Streebog step needs its include and the table that both sizes share. See RECIPE_SBOG
   // in the kernel include.
@@ -7106,8 +7154,8 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (prog.steps[k].algo == RECIPE_ALGO_SBOG512) sbog512 = true;
   }
 
-  if (sbog256 == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_SBOG256");
-  if (sbog512 == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_SBOG512");
+  if (sbog256 == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_SBOG256");
+  if (sbog512 == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_SBOG512");
 
   // A GOST R 34.11-94 step needs inc_hash_gost94.cl and the table of its S-box. See RECIPE_GOST94
   // in the kernel include.
@@ -7121,8 +7169,8 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (prog.steps[k].algo == RECIPE_ALGO_GOST94_CP) gost94_cp = true;
   }
 
-  if (gost94    == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_GOST94");
-  if (gost94_cp == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_GOST94_CP");
+  if (gost94    == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_GOST94");
+  if (gost94_cp == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_GOST94_CP");
 
   // A RIPEMD-320 step needs inc_hash_ripemd320.cl.
 
@@ -7133,7 +7181,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (prog.steps[k].algo == RECIPE_ALGO_RMD320) rmd320 = true;
   }
 
-  if (rmd320 == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_RMD320");
+  if (rmd320 == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_RMD320");
 
   // RIPEMD-128 and RIPEMD-256 steps need inc_hash_ripemd128.cl and inc_hash_ripemd256.cl.
 
@@ -7146,8 +7194,8 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (prog.steps[k].algo == RECIPE_ALGO_RMD256) rmd256 = true;
   }
 
-  if (rmd128 == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_RMD128");
-  if (rmd256 == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_RMD256");
+  if (rmd128 == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_RMD128");
+  if (rmd256 == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_RMD256");
 
   // An MD2 step needs inc_hash_md2.cl and its table. See RECIPE_MD2 in the kernel include.
 
@@ -7158,7 +7206,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (prog.steps[k].algo == RECIPE_ALGO_MD2) md2 = true;
   }
 
-  if (md2 == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_MD2");
+  if (md2 == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_MD2");
 
   // A SHA-0 step needs inc_hash_sha0.cl.
 
@@ -7169,7 +7217,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (prog.steps[k].algo == RECIPE_ALGO_SHA0) sha0 = true;
   }
 
-  if (sha0 == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_SHA0");
+  if (sha0 == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_SHA0");
 
   // A Snefru step needs inc_hash_snefru.cl and its table. See RECIPE_SNEFRU in the kernel include.
 
@@ -7180,7 +7228,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if ((prog.steps[k].algo == RECIPE_ALGO_SNE128) || (prog.steps[k].algo == RECIPE_ALGO_SNE256)) snefru = true;
   }
 
-  if (snefru == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_SNEFRU");
+  if (snefru == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_SNEFRU");
 
   // Skein steps need inc_hash_skein512.cl, and a PANAMA step needs inc_hash_panama.cl.
 
@@ -7194,8 +7242,8 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (prog.steps[k].algo == RECIPE_ALGO_PANAMA) panama = true;
   }
 
-  if (skein  == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_SKEIN512");
-  if (panama == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_PANAMA");
+  if (skein  == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_SKEIN512");
+  if (panama == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_PANAMA");
 
   // A mysql3 step needs inc_hash_mysql323.cl.
 
@@ -7206,7 +7254,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (prog.steps[k].algo == RECIPE_ALGO_MYSQL323) mysql323 = true;
   }
 
-  if (mysql323 == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_MYSQL323");
+  if (mysql323 == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_MYSQL323");
 
   // DES steps, lm and mdc2 need inc_cipher_des.cl and its tables, see RECIPE_DES in the kernel
   // include. lm and mdc2 also need inc_hash_lm.cl and inc_hash_mdc2.cl.
@@ -7223,10 +7271,10 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (prog.steps[k].algo == RECIPE_ALGO_MDC2) mdc2 = true;
   }
 
-  if ((des == true) || (lm == true) || (mdc2 == true)) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_DES");
+  if ((des == true) || (lm == true) || (mdc2 == true)) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_DES");
 
-  if (lm   == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_LM");
-  if (mdc2 == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_MDC2");
+  if (lm   == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_LM");
+  if (mdc2 == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_MDC2");
 
   // A HAVAL step needs inc_hash_haval.cl.
 
@@ -7237,7 +7285,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (recipe_algo_is_haval (prog.steps[k].algo) == true) haval = true;
   }
 
-  if (haval == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_HAVAL");
+  if (haval == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_HAVAL");
 
   // A Tiger step needs inc_hash_tiger.cl and its table. See RECIPE_TIGER in the kernel include.
 
@@ -7248,7 +7296,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (recipe_algo_is_tiger (prog.steps[k].algo) == true) tiger = true;
   }
 
-  if (tiger == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_TIGER");
+  if (tiger == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_TIGER");
 
   // The families from BLAKE on need their includes, see RECIPE_FAMILIES. ECHO and SHAvite also
   // need the AES tables, see RECIPE_TE in the kernel include.
@@ -7262,12 +7310,12 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
       if (recipe_family (prog.steps[k].algo) == &RECIPE_FAMILIES[i]) used = true;
     }
 
-    if (used == true) len += snprintf (buf + len, sizeof (buf) - len, " -D %s", RECIPE_FAMILIES[i].define);
+    if (used == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D %s", RECIPE_FAMILIES[i].define);
   }
 
   if (prog.slow == 1)
   {
-    len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_LOOP -D RECIPE_CARRY=%u -D RECIPE_ROOT_STEP=%u -D RECIPE_HKW=%u", prog.carry_cnt, prog.root_step, hk_words);
+    len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_LOOP -D RECIPE_CARRY=%u -D RECIPE_ROOT_STEP=%u -D RECIPE_HKW=%u", prog.carry_cnt, prog.root_step, hk_words);
 
     if (prog.kdf_blocks > 0)
     {
@@ -7301,19 +7349,19 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
       const u32 skip  = first * hlen;
       const u32 dklen = MIN (MIN (prog.kdf_dklen, (first + blocks) * hlen), skip + 64) - skip;
 
-      len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_KDF=%s -D RECIPE_KDF_FIRST=%u -D RECIPE_KDF_BLOCKS=%u -D RECIPE_KDF_DKLEN=%u -D RECIPE_KDF_FMT=%u -D RECIPE_KDF_KEY=%s -D RECIPE_KDF_SALT=%s -D RECIPE_KDF_KEYW=%u -D RECIPE_KDF_SALTW=%u -D RECIPE_KDF_OUT=%u", recipe_algo_name (prog.kdf_algo), first, blocks, dklen, prog.kdf_fmt, key_tok, salt_tok, prog.kdf_key.wide, prog.kdf_salt.wide, prog.kdf_out);
+      len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_KDF=%s -D RECIPE_KDF_FIRST=%u -D RECIPE_KDF_BLOCKS=%u -D RECIPE_KDF_DKLEN=%u -D RECIPE_KDF_FMT=%u -D RECIPE_KDF_KEY=%s -D RECIPE_KDF_SALT=%s -D RECIPE_KDF_KEYW=%u -D RECIPE_KDF_SALTW=%u -D RECIPE_KDF_OUT=%u", recipe_algo_name (prog.kdf_algo), first, blocks, dklen, prog.kdf_fmt, key_tok, salt_tok, prog.kdf_key.wide, prog.kdf_salt.wide, prog.kdf_out);
 
-      if (prog.kdf_whole == 1) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_KDF_WHOLE");
-      if (prog.kdf_raw   == 1) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_KDF_RAW");
+      if (prog.kdf_whole == 1) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_KDF_WHOLE");
+      if (prog.kdf_raw   == 1) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_KDF_RAW");
 
       // Each slice of the derived key specifies its carried variable, its first word counted from
       // the first computed block, and the number of words it contains.
 
-      len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_KDF_SLICES=%u", prog.kdf_slices_cnt);
+      len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_KDF_SLICES=%u", prog.kdf_slices_cnt);
 
       for (u32 i = 0; i < prog.kdf_slices_cnt; i++)
       {
-        len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_KDF_SL%u_V=%u -D RECIPE_KDF_SL%u_W=%u -D RECIPE_KDF_SL%u_N=%u", i, prog.kdf_slice_var[i], i, (prog.kdf_slice_start[i] - skip) / 4, i, prog.kdf_slice_len[i] / 4);
+        len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_KDF_SL%u_V=%u -D RECIPE_KDF_SL%u_W=%u -D RECIPE_KDF_SL%u_N=%u", i, prog.kdf_slice_var[i], i, (prog.kdf_slice_start[i] - skip) / 4, i, prog.kdf_slice_len[i] / 4);
       }
     }
 
@@ -7328,7 +7376,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
       {
         recipe_part_token (&prog, &prog.carry_init[c], false, dep, token, sizeof (token));
 
-        len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_I%u_SLOT=%u -D RECIPE_I%u_TOK=%s", istores, c, istores, token);
+        len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_I%u_SLOT=%u -D RECIPE_I%u_TOK=%s", istores, c, istores, token);
 
         istores++;
       }
@@ -7337,13 +7385,13 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
       {
         recipe_part_token (&prog, &prog.carry_loop[c], false, dep, token, sizeof (token));
 
-        len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_L%u_SLOT=%u -D RECIPE_L%u_TOK=%s", lstores, c, lstores, token);
+        len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_L%u_SLOT=%u -D RECIPE_L%u_TOK=%s", lstores, c, lstores, token);
 
         lstores++;
       }
     }
 
-    len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_ISTORES=%u -D RECIPE_LSTORES=%u", istores, lstores);
+    len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_ISTORES=%u -D RECIPE_LSTORES=%u", istores, lstores);
 
     // A carried variable the loop assigns changes every iteration, at the length of its step's
     // output. One it only reads is a static part of the block templates.
@@ -7352,9 +7400,9 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     {
       const bool dyn = (prog.carry_has_loop[c] == 1);
 
-      len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_C%u_DYN=%u", c, (dyn == true) ? 1 : 0);
+      len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_C%u_DYN=%u", c, (dyn == true) ? 1 : 0);
 
-      if (dyn == true) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_C%u_LEN=%u", c, prog.steps[prog.carry_loop[c].idx].cut_len);
+      if (dyn == true) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_C%u_LEN=%u", c, prog.steps[prog.carry_loop[c].idx].cut_len);
     }
 
     // When every loop step hashes from a block template, the loop kernel runs the iterations those
@@ -7374,9 +7422,9 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
 
     const bool tloop = (prog.kdf_blocks == 0) && (loop_steps > 0) && (tpl_steps == loop_steps);
 
-    len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_TLOOP=%u", (tloop == true) ? 1 : 0);
+    len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_TLOOP=%u", (tloop == true) ? 1 : 0);
 
-    if (prog.root_var > 0) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_ROOT_VAR=%u -D RECIPE_ROOT_VFMT=%u", prog.root_var - 1, prog.root_vfmt);
+    if (prog.root_var > 0) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_ROOT_VAR=%u -D RECIPE_ROOT_VFMT=%u", prog.root_var - 1, prog.root_vfmt);
   }
 
   // Each string takes RECIPE_LIT_WORDS words in the kernel, 4 unless a string is longer than 16
@@ -7386,7 +7434,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
 
   for (u32 l = 0; l < prog.lits_cnt; l++) lit_words = MAX (lit_words, ((prog.lit_lens[l] + 15) / 16) * 4);
 
-  if (lit_words > 4) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_LIT_WORDS=%u", lit_words);
+  if (lit_words > 4) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_LIT_WORDS=%u", lit_words);
 
   for (u32 l = 0; l < prog.lits_cnt; l++)
   {
@@ -7395,16 +7443,16 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     memset (words, 0, sizeof (words));
     memcpy (words, prog.lits[l], prog.lit_lens[l]);
 
-    len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_L%u_LEN=%u", l, prog.lit_lens[l]);
+    len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_L%u_LEN=%u", l, prog.lit_lens[l]);
 
-    for (u32 i = 0; i < lit_words; i++) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_L%u_W%u=0x%08x", l, i, words[i]);
+    for (u32 i = 0; i < lit_words; i++) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_L%u_W%u=0x%08x", l, i, words[i]);
   }
 
   // Transformed copies of pass and salt name their source and four transform slots, using NONE for
   // unused slots. A and B are arguments, H holds wperm indices beyond the eighth, and L indicates
   // whether a cut has a length. See RECIPE_XRUN in the kernel include.
 
-  if (prog.xforms_cnt > 0) len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_XFORMS=%u", prog.xforms_cnt);
+  if (prog.xforms_cnt > 0) len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_XFORMS=%u", prog.xforms_cnt);
 
   for (u32 x = 0; x < prog.xforms_cnt; x++)
   {
@@ -7418,7 +7466,7 @@ static char *recipe_jit_prog (const recipe_prog_t *src_prog, const bool root_nat
     if (xform->src == RECIPE_PART_PEPPER) src = "PEPPER";
     if (xform->src == RECIPE_PART_USER)   src = "USER";
 
-    len += snprintf (buf + len, sizeof (buf) - len, " -D RECIPE_X%u_SRC=%s", x, src);
+    len = recipe_jit_append (buf, sizeof (buf), len, " -D RECIPE_X%u_SRC=%s", x, src);
 
     len = recipe_jit_xops (buf, sizeof (buf), len, "X", x, xform->ops, xform->ops_cnt);
   }
