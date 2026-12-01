@@ -161,26 +161,60 @@ static int module_hash_encode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYB
 
   const pbkdf2_sha512_t *pbkdf2_sha512 = (const pbkdf2_sha512_t *) esalt_buf;
 
-  int line_len = 0;
+  int line_len = snprintf (line_buf, line_size, "%s%u.", SIGNATURE_SHA512GRUB, salt->salt_iter + 1);
 
-  line_len += snprintf (line_buf + line_len, line_size - line_len, "%s%u.", SIGNATURE_SHA512GRUB, salt->salt_iter + 1);
+  if (line_len < 0) return 0;
+
+  if (line_len >= line_size)
+  {
+    const int max_len = line_size - 1;
+
+    return max_len;
+  }
 
   const unsigned char *salt_buf_ptr = (const unsigned char *) pbkdf2_sha512->salt_buf;
 
   for (u32 i = 0; i < salt->salt_len; i++)
   {
-    line_len += snprintf (line_buf + line_len, line_size - line_len, "%02x", salt_buf_ptr[i]);
+    const int room = line_size - line_len;
+
+    if (room <= 1) break;
+
+    const int n = snprintf (line_buf + line_len, (size_t) room, "%02x", salt_buf_ptr[i]);
+
+    if ((n < 0) || (n >= room))
+    {
+      line_len = line_size - 1;
+
+      break;
+    }
+
+    line_len += n;
   }
 
-  line_len += snprintf (line_buf + line_len, line_size - line_len, ".%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x",
-    digest[ 1], digest[ 0],
-    digest[ 3], digest[ 2],
-    digest[ 5], digest[ 4],
-    digest[ 7], digest[ 6],
-    digest[ 9], digest[ 8],
-    digest[11], digest[10],
-    digest[13], digest[12],
-    digest[15], digest[14]);
+  if (line_len < line_size)
+  {
+    const int room = line_size - line_len;
+
+    const int n = snprintf (line_buf + line_len, (size_t) room, ".%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x",
+      digest[ 1], digest[ 0],
+      digest[ 3], digest[ 2],
+      digest[ 5], digest[ 4],
+      digest[ 7], digest[ 6],
+      digest[ 9], digest[ 8],
+      digest[11], digest[10],
+      digest[13], digest[12],
+      digest[15], digest[14]);
+
+    if ((n < 0) || (n >= room))
+    {
+      line_len = line_size - 1;
+    }
+    else
+    {
+      line_len += n;
+    }
+  }
 
   return line_len;
 }

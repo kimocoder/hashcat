@@ -208,6 +208,43 @@ static int module_hash_decode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYB
   return PARSER_OK;
 }
 
+static __attribute__ ((format (__MINGW_PRINTF_FORMAT, 4, 5))) int ikepsk_append_fmt (char *buf, const int len, const int size, const char *fmt, ...)
+{
+  if (size <= 0) return 0;
+
+  if (len < 0) return 0;
+
+  if (len >= size)
+  {
+    const int max_len = size - 1;
+
+    return max_len;
+  }
+
+  const int room = size - len;
+
+  va_list ap;
+
+  va_start (ap, fmt);
+
+  const int n = vsnprintf (buf + len, (size_t) room, fmt, ap);
+
+  va_end (ap);
+
+  if (n < 0) return len;
+
+  if (n >= room)
+  {
+    const int max_len = size - 1;
+
+    return max_len;
+  }
+
+  const int next = len + n;
+
+  return next;
+}
+
 static int module_hash_encode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYBE_UNUSED const void *digest_buf, MAYBE_UNUSED const salt_t *salt, MAYBE_UNUSED const void *esalt_buf, MAYBE_UNUSED const void *hook_salt_buf, MAYBE_UNUSED const hashinfo_t *hash_info, char *line_buf, MAYBE_UNUSED const int line_size)
 {
   const u32 *digest = (const u32 *) digest_buf;
@@ -222,13 +259,13 @@ static int module_hash_encode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYB
 
   for (u32 i = 0; i < 6; i++)
   {
-    if (i > 0) line_len += snprintf (&line_buf[line_len], line_size - line_len, ":");
+    if (i > 0) line_len = ikepsk_append_fmt (line_buf, line_len, line_size, ":");
 
     const u32 msg_end = ikepsk->msg_len[i];
 
     for (u32 j = msg_start; j < msg_end; j++)
     {
-      line_len += snprintf (&line_buf[line_len], line_size - line_len, "%02x", msg_buf[j]);
+      line_len = ikepsk_append_fmt (line_buf, line_len, line_size, "%02x", msg_buf[j]);
     }
 
     msg_start = msg_end;
@@ -236,25 +273,25 @@ static int module_hash_encode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYB
 
   const u8 *nr_buf = (const u8 *) ikepsk->nr_buf;
 
-  line_len += snprintf (&line_buf[line_len], line_size - line_len, ":");
+  line_len = ikepsk_append_fmt (line_buf, line_len, line_size, ":");
 
   for (u32 i = 0; i < ikepsk->ni_len; i++)
   {
-    line_len += snprintf (&line_buf[line_len], line_size - line_len, "%02x", nr_buf[i]);
+    line_len = ikepsk_append_fmt (line_buf, line_len, line_size, "%02x", nr_buf[i]);
   }
 
-  line_len += snprintf (&line_buf[line_len], line_size - line_len, ":");
+  line_len = ikepsk_append_fmt (line_buf, line_len, line_size, ":");
 
   for (u32 i = ikepsk->ni_len; i < ikepsk->nr_len; i++)
   {
-    line_len += snprintf (&line_buf[line_len], line_size - line_len, "%02x", nr_buf[i]);
+    line_len = ikepsk_append_fmt (line_buf, line_len, line_size, "%02x", nr_buf[i]);
   }
 
-  line_len += snprintf (&line_buf[line_len], line_size - line_len, ":");
+  line_len = ikepsk_append_fmt (line_buf, line_len, line_size, ":");
 
   for (u32 i = 0; i < 8; i++)
   {
-    line_len += snprintf (&line_buf[line_len], line_size - line_len, "%08x", digest[i]);
+    line_len = ikepsk_append_fmt (line_buf, line_len, line_size, "%08x", digest[i]);
   }
 
   return line_len;

@@ -374,7 +374,20 @@ static int module_hash_encode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYB
 
   for (u32 v = 0; v < hashids->values_cnt; v++)
   {
-    values_len += snprintf (values + values_len, sizeof (values) - values_len, (v == 0) ? "%" PRIu64 : ",%" PRIu64, hashids->values[v]);
+    const size_t room = sizeof (values) - (size_t) values_len;
+
+    if (room <= 1) break;
+
+    const int n = snprintf (values + values_len, room, (v == 0) ? "%" PRIu64 : ",%" PRIu64, hashids->values[v]);
+
+    if ((n < 0) || ((size_t) n >= room))
+    {
+      values_len = (int) (sizeof (values) - 1);
+
+      break;
+    }
+
+    values_len += n;
   }
 
   char target[HASHIDS_OUT_MAX + 1] = { 0 };

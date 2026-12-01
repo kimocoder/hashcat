@@ -329,6 +329,43 @@ static int module_hash_decode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYB
   return rc;
 }
 
+static __attribute__ ((format (__MINGW_PRINTF_FORMAT, 4, 5))) int pkzip_append_fmt (char *buf, const int len, const int size, const char *fmt, ...)
+{
+  if (size <= 0) return 0;
+
+  if (len < 0) return 0;
+
+  if (len >= size)
+  {
+    const int max_len = size - 1;
+
+    return max_len;
+  }
+
+  const int room = size - len;
+
+  va_list ap;
+
+  va_start (ap, fmt);
+
+  const int n = vsnprintf (buf + len, (size_t) room, fmt, ap);
+
+  va_end (ap);
+
+  if (n < 0) return len;
+
+  if (n >= room)
+  {
+    const int max_len = size - 1;
+
+    return max_len;
+  }
+
+  const int next = len + n;
+
+  return next;
+}
+
 static int module_hash_encode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYBE_UNUSED const void *digest_buf, MAYBE_UNUSED const salt_t *salt, MAYBE_UNUSED const void *esalt_buf, MAYBE_UNUSED const void *hook_salt_buf, MAYBE_UNUSED const hashinfo_t *hash_info, char *line_buf, MAYBE_UNUSED const int line_size)
 {
   const pkzip_t *pkzip = (const pkzip_t *) esalt_buf;
@@ -337,46 +374,46 @@ static int module_hash_encode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYB
 
   if (pkzip->version == 1)
   {
-    out_len += snprintf (line_buf + out_len, line_size - out_len, "%s", SIGNATURE_PKZIP_V1);
+    out_len = pkzip_append_fmt (line_buf, out_len, line_size, "%s", SIGNATURE_PKZIP_V1);
   }
   else
   {
-    out_len += snprintf (line_buf + out_len, line_size - out_len, "%s", SIGNATURE_PKZIP_V2);
+    out_len = pkzip_append_fmt (line_buf, out_len, line_size, "%s", SIGNATURE_PKZIP_V2);
   }
 
-  out_len += snprintf (line_buf + out_len, line_size - out_len, "%i*%i*", pkzip->hash_count, pkzip->checksum_size);
+  out_len = pkzip_append_fmt (line_buf, out_len, line_size, "%i*%i*", pkzip->hash_count, pkzip->checksum_size);
 
-  out_len += snprintf (line_buf + out_len, line_size - out_len, "%i*%i*", pkzip->hash.data_type_enum, pkzip->hash.magic_type_enum);
+  out_len = pkzip_append_fmt (line_buf, out_len, line_size, "%i*%i*", pkzip->hash.data_type_enum, pkzip->hash.magic_type_enum);
 
   if (pkzip->hash.data_type_enum > 1)
   {
-    out_len += snprintf (line_buf + out_len, line_size - out_len, "%x*%x*%x*%x*%x*", pkzip->hash.compressed_length, pkzip->hash.uncompressed_length, pkzip->hash.crc32, pkzip->hash.offset, pkzip->hash.additional_offset);
+    out_len = pkzip_append_fmt (line_buf, out_len, line_size, "%x*%x*%x*%x*%x*", pkzip->hash.compressed_length, pkzip->hash.uncompressed_length, pkzip->hash.crc32, pkzip->hash.offset, pkzip->hash.additional_offset);
   }
 
-  out_len += snprintf (line_buf + out_len, line_size - out_len, "%i*%x*%04x*", pkzip->hash.compression_type, pkzip->hash.data_length, pkzip->hash.checksum_from_crc);
+  out_len = pkzip_append_fmt (line_buf, out_len, line_size, "%i*%x*%04x*", pkzip->hash.compression_type, pkzip->hash.data_length, pkzip->hash.checksum_from_crc);
 
   if (pkzip->version == 2)
   {
-    out_len += snprintf (line_buf + out_len, line_size - out_len, "%04x*", pkzip->hash.checksum_from_timestamp);
+    out_len = pkzip_append_fmt (line_buf, out_len, line_size, "%04x*", pkzip->hash.checksum_from_timestamp);
   }
 
   for (u32 i = 0; i < pkzip->hash.data_length / 4; i++)
   {
-    out_len += snprintf (line_buf + out_len, line_size - out_len, "%08x", byte_swap_32 (pkzip->hash.data[i]));
+    out_len = pkzip_append_fmt (line_buf, out_len, line_size, "%08x", byte_swap_32 (pkzip->hash.data[i]));
   }
 
   for (u32 i = 0; i < pkzip->hash.data_length % 4; i++)
   {
-    out_len += snprintf (line_buf + out_len, line_size - out_len, "%02x", (pkzip->hash.data[pkzip->hash.data_length / 4] >> i*8) & 0xff);
+    out_len = pkzip_append_fmt (line_buf, out_len, line_size, "%02x", (pkzip->hash.data[pkzip->hash.data_length / 4] >> i*8) & 0xff);
   }
 
   if (pkzip->version == 1)
   {
-    out_len += snprintf (line_buf + out_len, line_size - out_len, "*$/pkzip$");
+    out_len = pkzip_append_fmt (line_buf, out_len, line_size, "*$/pkzip$");
   }
   else
   {
-    out_len += snprintf (line_buf + out_len, line_size - out_len, "*$/pkzip2$");
+    out_len = pkzip_append_fmt (line_buf, out_len, line_size, "*$/pkzip2$");
   }
 
   return out_len;

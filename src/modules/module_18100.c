@@ -194,38 +194,61 @@ static int module_hash_encode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYB
   int i = 0, line_len = 0;
   for (; i < count - 1; i += 1)
   {
+    const int room = line_size - line_len;
+
+    if (room <= 1) break;
+
     const u64 tmp_salt_buf = (((u64) (salt->salt_buf[4 * i + 2])) << 32) | ((u64) (salt->salt_buf[4 * i + 3]));
-    const int ret = snprintf (line_buf + line_len, line_size - line_len, "%06d%c%" PRIu64 "%c", digest[i], ':', tmp_salt_buf, ':');
-    line_len += ret;
+    const int ret = snprintf (line_buf + line_len, (size_t) room, "%06d%c%" PRIu64 "%c", digest[i], ':', tmp_salt_buf, ':');
 
     // error
     if (ret < 0)
     {
       return ret;
     }
+
+    if (ret >= room)
+    {
+      line_len = line_size - 1;
+
+      return line_len;
+    }
+
+    line_len += ret;
   }
 
   // the last TOTP code, with the time step if it is not the RFC 6238 default of 30
   const u64 tmp_salt_buf = (((u64) (salt->salt_buf[4 * i + 2])) << 32) | ((u64) (salt->salt_buf[4 * i + 3]));
 
+  const int room = line_size - line_len;
+
+  if (room <= 1) return line_len;
+
   int ret;
 
   if (totp->step == 30)
   {
-    ret = snprintf (line_buf + line_len, line_size - line_len, "%06d%c%" PRIu64, digest[i], ':', tmp_salt_buf);
+    ret = snprintf (line_buf + line_len, (size_t) room, "%06d%c%" PRIu64, digest[i], ':', tmp_salt_buf);
   }
   else
   {
-    ret = snprintf (line_buf + line_len, line_size - line_len, "%06d%c%" PRIu64 "%c%" PRIu64, digest[i], ':', tmp_salt_buf, ':', totp->step);
+    ret = snprintf (line_buf + line_len, (size_t) room, "%06d%c%" PRIu64 "%c%" PRIu64, digest[i], ':', tmp_salt_buf, ':', totp->step);
   }
-
-  line_len += ret;
 
   // error
   if (ret < 0)
   {
     return ret;
   }
+
+  if (ret >= room)
+  {
+    line_len = line_size - 1;
+
+    return line_len;
+  }
+
+  line_len += ret;
 
   return line_len;
 }

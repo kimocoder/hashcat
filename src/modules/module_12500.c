@@ -211,11 +211,33 @@ static int module_hash_encode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYB
       byte_swap_32 (salt->salt_buf[0]),
       byte_swap_32 (salt->salt_buf[1]));
 
+  if (line_len < 0) return 0;
+
+  if (line_len >= line_size)
+  {
+    const int max_len = line_size - 1;
+
+    return max_len;
+  }
+
   const u32 crypted_words = (salt->salt_len - 8) / 4;
 
   for (u32 i = 0; i < crypted_words; i++)
   {
-    line_len += snprintf (line_buf + line_len, line_size - line_len, "%08x", salt->salt_buf[2 + i]);
+    const int room = line_size - line_len;
+
+    if (room <= 1) break;
+
+    const int n = snprintf (line_buf + line_len, (size_t) room, "%08x", salt->salt_buf[2 + i]);
+
+    if ((n < 0) || (n >= room))
+    {
+      line_len = line_size - 1;
+
+      break;
+    }
+
+    line_len += n;
   }
 
   return line_len;

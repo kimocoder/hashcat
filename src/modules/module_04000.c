@@ -241,22 +241,53 @@ static const char *module_st_hash (MAYBE_UNUSED const hashconfig_t *hashconfig, 
 
   int st_len = snprintf (st_hash_buf, sizeof (st_hash_buf), "%.*s%.*s%.*s", (int) prog.root_pre_len, (const char *) prog.root_pre, (int) out_len, (const char *) out, (int) prog.root_suf_len, (const char *) prog.root_suf);
 
+  if (st_len < 0) st_len = 0;
+
+  if ((size_t) st_len >= sizeof (st_hash_buf)) st_len = (int) (sizeof (st_hash_buf) - 1);
+
   // A result such as base64 (sha1_bin (pass . salt) . salt) carries the salt in its text, so the line
   // leaves the salt field empty, and leaves it out when no field or count follows.
 
   const bool tail = (prog.root_tail > 0);
   const bool more = (prog.fields != 0) || (prog.line_iter == 1);
 
-  if ((tail == false) || (more == true)) st_len += snprintf (st_hash_buf + st_len, sizeof (st_hash_buf) - st_len, "*%s", (tail == true) ? "" : st_salt);
+  if ((tail == false) || (more == true))
+  {
+    const size_t room = sizeof (st_hash_buf) - (size_t) st_len;
+
+    const int n = snprintf (st_hash_buf + st_len, room, "*%s", (tail == true) ? "" : st_salt);
+
+    if ((n < 0) || ((size_t) n >= room))
+    {
+      st_len = (int) (sizeof (st_hash_buf) - 1);
+    }
+    else
+    {
+      st_len += n;
+    }
+  }
 
   for (u32 f = 0; f < RECIPE_MAX_FIELDS; f++)
   {
     if ((prog.fields & (1u << f)) == 0) continue;
 
-    st_len += snprintf (st_hash_buf + st_len, sizeof (st_hash_buf) - st_len, "*%s", ST_FIELDS[f]);
+    const size_t room = sizeof (st_hash_buf) - (size_t) st_len;
+
+    if (room <= 1) break;
+
+    const int n = snprintf (st_hash_buf + st_len, room, "*%s", ST_FIELDS[f]);
+
+    if ((n < 0) || ((size_t) n >= room))
+    {
+      st_len = (int) (sizeof (st_hash_buf) - 1);
+
+      break;
+    }
+
+    st_len += n;
   }
 
-  if (prog.line_iter == 1) snprintf (st_hash_buf + st_len, sizeof (st_hash_buf) - st_len, "*%u", RECIPE_ITER_ST);
+  if (prog.line_iter == 1) snprintf (st_hash_buf + st_len, sizeof (st_hash_buf) - (size_t) st_len, "*%u", RECIPE_ITER_ST);
 
   return st_hash_buf;
 }

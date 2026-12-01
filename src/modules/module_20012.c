@@ -173,11 +173,33 @@ static int module_hash_encode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYB
 
   int line_len = snprintf (line_buf, line_size, "%s%i*", SIGNATURE_DISKCRYPTOR, DISKCRYPTOR_VERSION);
 
+  if (line_len < 0) return 0;
+
+  if (line_len >= line_size)
+  {
+    const int max_len = line_size - 1;
+
+    return max_len;
+  }
+
   // ... then add the full header (in hexadecimal):
 
   for (u32 i = 0; i < 512; i++)
   {
-    line_len += snprintf (line_buf + line_len, line_size - line_len, "%08x", byte_swap_32 (diskcryptor_esalt->salt_buf[i]));
+    const int room = line_size - line_len;
+
+    if (room <= 1) break;
+
+    const int n = snprintf (line_buf + line_len, (size_t) room, "%08x", byte_swap_32 (diskcryptor_esalt->salt_buf[i]));
+
+    if ((n < 0) || (n >= room))
+    {
+      line_len = line_size - 1;
+
+      break;
+    }
+
+    line_len += n;
   }
 
   return line_len;

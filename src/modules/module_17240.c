@@ -552,7 +552,22 @@ static i32 module_hash_encode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYB
 
   i32 count = snprintf (line_buf, line_size, format, data->method, data->offset, data->packed, data->unpacked, data->crc, zip->check);
 
-  for (u32 i = 0; i < data->sample_len; i++) count += snprintf (&line_buf[count], line_size - count, "%02x", data->sample[i]);
+  if ((count < 0) || (count >= line_size)) return 0;
+
+  for (u32 i = 0; i < data->sample_len; i++)
+  {
+    const i32 room = line_size - count;
+
+    if (room <= 1) return 0;
+
+    const i32 n = snprintf (&line_buf[count], (size_t) room, "%02x", data->sample[i]);
+
+    if ((n < 0) || (n >= room)) return 0;
+
+    count += n;
+  }
+
+  if ((line_size - count) < 3) return 0;
 
   line_buf[count++] = '*';
 

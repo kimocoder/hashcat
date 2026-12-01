@@ -136,16 +136,44 @@ static int module_hash_encode (MAYBE_UNUSED const hashconfig_t *hashconfig, MAYB
 
   for (u32 i = 0; i < rakp->salt_len; i++)
   {
-    line_len += snprintf (line_buf + line_len, line_size - line_len, "%02x", ptr[i ^ 3]); // the ^ 3 index converts LE -> BE
+    const int room = line_size - line_len;
+
+    if (room <= 1) break;
+
+    // the ^ 3 index converts LE -> BE
+    const int n = snprintf (line_buf + line_len, (size_t) room, "%02x", ptr[i ^ 3]);
+
+    if ((n < 0) || (n >= room))
+    {
+      line_len = line_size - 1;
+
+      break;
+    }
+
+    line_len += n;
   }
 
-  line_len += snprintf (line_buf + line_len, line_size - line_len, "%c%08x%08x%08x%08x%08x",
-    hashconfig->separator,
-    digest[0],
-    digest[1],
-    digest[2],
-    digest[3],
-    digest[4]);
+  if (line_len < line_size)
+  {
+    const int room = line_size - line_len;
+
+    const int n = snprintf (line_buf + line_len, (size_t) room, "%c%08x%08x%08x%08x%08x",
+      hashconfig->separator,
+      digest[0],
+      digest[1],
+      digest[2],
+      digest[3],
+      digest[4]);
+
+    if ((n < 0) || (n >= room))
+    {
+      line_len = line_size - 1;
+    }
+    else
+    {
+      line_len += n;
+    }
+  }
 
   return line_len;
 }
